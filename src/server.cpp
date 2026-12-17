@@ -1,0 +1,735 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+#include "server.h"
+
+#include "chat.h"
+#include "common.h"
+#include "engine.h"
+#include "json.h"
+#include "tokenizer.h"
+#include "vision.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <mutex>
+#include <random>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace mistral5 {
+
+namespace {
+
+using clock_t_ = std::chrono::steady_clock;
+
+double ms_since(clock_t_::time_point t) {
+    return std::chrono::duration<double, std::milli>(clock_t_::now() - t).count();
+}
+
+struct HttpRequest {
+    std::string                                  method, path;
+    std::unordered_map<std::string, std::string> headers;
+    std::string                                  body;
+};
+
+std::string lower_str(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+std::string trim_str(std::string_view s) {
+    const char* ws = " \t\r\n";
+    const size_t a = s.find_first_not_of(ws);
+    if (a == std::string_view::npos) return {};
+    return std::string(s.substr(a, s.find_last_not_of(ws) + 1 - a));
+}
+
+bool send_all(SOCKET sock, std::string_view data) {
+    while (!data.empty()) {
+        const int n = ::send(sock, data.data(), static_cast<int>(std::min<size_t>(data.size(), 1 << 20)), 0);
+        if (n <= 0) return false;
+        data.remove_prefix(static_cast<size_t>(n));
+    }
+    return true;
+}
+
+constexpr const char* kCors = "Access-Control-Allow-Origin: *\r\n"
+                              "Access-Control-Allow-Headers: *\r\n"
+                              "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+
+void send_json(SOCKET sock, int status, const char* status_text, const Json& body) {
+    const std::string b = body.dump();
+    send_all(sock, strfmt("HTTP/1.1 %d %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %zu\r\n"
+                          "%sConnection: close\r\n\r\n",
+                          status, status_text, b.size(), kCors) + b);
+}
+
+void send_error(SOCKET sock, int status, const char* status_text, const std::string& msg,
+                const char* type = "invalid_request_error", const char* code = nullptr) {
+    Json err = Json::object();
+    err.set("message", msg);
+    err.set("type", type);
+    err.set("param", nullptr);
+    err.set("code", code ? Json(code) : Json(nullptr));
+    Json root = Json::object();
+    root.set("error", std::move(err));
+    send_json(sock, status, status_text, root);
+}
+
+class EventStream {
+public:
+    explicit EventStream(SOCKET sock) : sock_(sock) {}
+    bool started() const { return started_; }
+    bool alive() const { return alive_; }
+    bool start() {
+        started_ = true;
+        alive_ = send_all(sock_, std::string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+                                             "Cache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n") +
+                                     kCors + "Connection: close\r\n\r\n");
+        return alive_;
+    }
+    bool send(const Json& j) { return chunk("data: " + j.dump() + "\n\n"); }
+    void end() {
+        if (chunk("data: [DONE]\n\n")) send_all(sock_, "0\r\n\r\n");
+    }
+
+private:
+    bool chunk(const std::string& payload) {
+        if (!alive_) return false;
+        alive_ = send_all(sock_, strfmt("%zx\r\n", payload.size()) + payload + "\r\n");
+        return alive_;
+    }
+    SOCKET sock_;
+    bool   started_ = false;
+    bool   alive_   = true;
+};
+
+int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
+    constexpr size_t kMaxHeader = 64 * 1024;
+    constexpr size_t kMaxBody   = 64 * 1024 * 1024;
+    std::string buf;
+    char tmp[8192];
+    size_t hdr_end = std::string::npos;
+
+    while (hdr_end == std::string::npos) {
+        int n = ::recv(sock, tmp, sizeof(tmp), 0);
+        if (n <= 0) { err = "client closed connection"; return 400; }
+        buf.append(tmp, static_cast<size_t>(n));
+        hdr_end = buf.find("\r\n\r\n");
+        if (buf.size() > kMaxHeader && hdr_end == std::string::npos) { err = "headers too large"; return 431; }
+    }
+
+    const std::string_view head(buf.data(), hdr_end);
+    size_t line_end = head.find("\r\n");
+    if (line_end == std::string_view::npos) line_end = head.size();
+    std::string_view req_line = head.substr(0, line_end);
+    size_t sp1 = req_line.find(' ');
+    size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : req_line.find(' ', sp1 + 1);
+    if (sp1 == std::string_view::npos || sp2 == std::string_view::npos) { err = "bad request line"; return 400; }
+    req.method = std::string(req_line.substr(0, sp1));
+    std::string raw_path(req_line.substr(sp1 + 1, sp2 - sp1 - 1));
+    size_t qpos = raw_path.find('?');
+    req.path = (qpos == std::string::npos) ? raw_path : raw_path.substr(0, qpos);
+
+    size_t pos = line_end + 2;
+    while (pos < head.size()) {
+        size_t e = head.find("\r\n", pos);
+        if (e == std::string_view::npos) e = head.size();
+        std::string_view line = head.substr(pos, e - pos);
+        size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            req.headers[lower_str(trim_str(line.substr(0, colon)))] = trim_str(line.substr(colon + 1));
+        }
+        pos = e + 2;
+    }
+
+    size_t content_len = 0;
+    if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
+        try { content_len = std::stoull(it->second); } catch (...) { err = "invalid content-length"; return 400; }
+    }
+    if (content_len > kMaxBody) { err = "body too large"; return 413; }
+
+    req.body = buf.substr(hdr_end + 4);
+    while (req.body.size() < content_len) {
+        int n = ::recv(sock, tmp, sizeof(tmp), 0);
+        if (n <= 0) { err = "truncated body"; return 400; }
+        req.body.append(tmp, static_cast<size_t>(n));
+    }
+    if (req.body.size() > content_len) req.body.resize(content_len);
+    return 0;
+}
+
+bool check_auth(const HttpRequest& req, const std::string& api_key) {
+    if (api_key.empty()) return true;
+    auto it = req.headers.find("authorization");
+    if (it == req.headers.end()) return false;
+    const std::string& v = it->second;
+    if (v.size() <= 7 || lower_str(v.substr(0, 7)) != "bearer ") return false;
+    return trim_str(v.substr(7)) == api_key;
+}
+
+std::string random_id(const char* prefix) {
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    uint64_t a = rng(), b = rng();
+    return strfmt("%s-%016llx%08llx", prefix, (unsigned long long)a, (unsigned long long)(b & 0xFFFFFFFFULL));
+}
+
+SampleParams parse_sampling(const Json& body, const SampleParams& def) {
+    SampleParams sp = def;
+    static thread_local std::mt19937_64 rng(std::random_device{}());
+    sp.seed = rng();
+    auto gf = [&](const char* k, float& dst) {
+        if (const Json* v = body.find(k); v && v->is_number()) dst = (float)v->as_double(dst);
+    };
+    auto gi = [&](const char* k, int32_t& dst) {
+        if (const Json* v = body.find(k); v && v->is_number()) dst = (int32_t)v->as_int(dst);
+    };
+    gf("temperature",       sp.temperature);
+    gi("top_k",             sp.top_k);
+    gf("top_p",             sp.top_p);
+    gf("min_p",             sp.min_p);
+    gf("repeat_penalty",    sp.repeat_penalty);
+    gf("presence_penalty",  sp.presence_penalty);
+    gf("frequency_penalty", sp.frequency_penalty);
+    gi("penalty_last_n",    sp.penalty_last_n);
+    if (const Json* v = body.find("seed"); v && v->is_number()) {
+        sp.seed = static_cast<uint64_t>(v->as_int(0));
+    }
+    return sp;
+}
+
+std::vector<std::string> parse_stops(const Json& body) {
+    std::vector<std::string> stops;
+    if (const Json* st = body.find("stop")) {
+        if (st->is_string() && !st->sval.empty()) stops.push_back(st->sval);
+        else if (st->is_array()) {
+            for (const auto& s : st->arr) if (s.is_string() && !s.sval.empty()) stops.push_back(s.sval);
+        }
+    }
+    return stops;
+}
+
+Json tool_call_json(const ToolCall& tc, int index, bool for_delta) {
+    Json fn = Json::object();
+    fn.set("name", tc.name);
+    fn.set("arguments", tc.arguments_json);
+    Json obj = Json::object();
+    if (for_delta) obj.set("index", index);
+    obj.set("id", tc.id);
+    obj.set("type", "function");
+    obj.set("function", std::move(fn));
+    return obj;
+}
+
+Json usage_json(int prompt_toks, int comp_toks, double prefill_ms, double decode_ms, int cached_toks) {
+    Json u = Json::object();
+    u.set("prompt_tokens", prompt_toks);
+    u.set("completion_tokens", comp_toks);
+    u.set("total_tokens", prompt_toks + comp_toks);
+    Json pd = Json::object();
+    pd.set("cached_tokens", cached_toks);
+    u.set("prompt_tokens_details", std::move(pd));
+    Json t = Json::object();
+    t.set("prefill_ms", prefill_ms);
+    t.set("decode_ms", decode_ms);
+    t.set("prefill_tok_per_s", prefill_ms > 0 ? (prompt_toks - cached_toks) * 1000.0 / prefill_ms : 0.0);
+    t.set("decode_tok_per_s", decode_ms > 0 ? comp_toks * 1000.0 / decode_ms : 0.0);
+    u.set("timings", std::move(t));
+    return u;
+}
+
+} // namespace
+
+int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
+               const Tokenizer& tok,
+               const ServerOptions& opts)
+{
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        throw std::runtime_error("WSAStartup failed");
+    }
+    struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wg;
+
+    std::mutex eng_mtx;
+    std::unique_ptr<Engine> eng = make_engine();
+    clock_t_::time_point last_used = clock_t_::now();
+    std::atomic<bool> stop_idle{false};
+
+    auto ensure_engine = [&]() -> Engine& {
+        if (!eng) {
+            std::printf("[server] reloading engine on demand...\n");
+            eng = make_engine();
+        }
+        last_used = clock_t_::now();
+        return *eng;
+    };
+
+    std::thread idle_thread;
+    if (opts.idle_unload_min > 0.0) {
+        idle_thread = std::thread([&]() {
+            while (!stop_idle.load(std::memory_order_relaxed)) {
+                std::this_thread::sleep_for(std::chrono::seconds(5));
+                std::lock_guard<std::mutex> lk(eng_mtx);
+                if (eng && ms_since(last_used) >= opts.idle_unload_min * 60000.0) {
+                    std::printf("[server] idle %.1f min -> unloading engine to free VRAM/RAM\n", opts.idle_unload_min);
+                    eng.reset();
+                }
+            }
+        });
+    }
+
+    SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_sock == INVALID_SOCKET) throw std::runtime_error("socket() failed");
+    int yes = 1;
+    ::setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<u_short>(opts.port));
+    if (opts.host == "0.0.0.0" || opts.host.empty()) {
+        addr.sin_addr.s_addr = INADDR_ANY;
+    } else if (::inet_pton(AF_INET, opts.host.c_str(), &addr.sin_addr) != 1) {
+        ::closesocket(listen_sock);
+        throw std::runtime_error("invalid bind host: " + opts.host);
+    }
+    if (::bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::closesocket(listen_sock);
+        throw std::runtime_error(strfmt("bind(%s:%d) failed", opts.host.c_str(), opts.port));
+    }
+    if (::listen(listen_sock, 16) != 0) {
+        ::closesocket(listen_sock);
+        throw std::runtime_error("listen() failed");
+    }
+
+    std::printf("[server] listening on http://%s:%d (model=%s, mtp_draft=%d, vision=%s)\n",
+                opts.host.c_str(), opts.port, opts.model_alias.c_str(), opts.mtp_draft,
+                opts.vision ? "enabled" : "off");
+
+    for (;;) {
+        SOCKET client = ::accept(listen_sock, nullptr, nullptr);
+        if (client == INVALID_SOCKET) continue;
+        struct SockGuard { SOCKET s; ~SockGuard() { if (s != INVALID_SOCKET) ::closesocket(s); } } sg{client};
+
+        HttpRequest req;
+        std::string rerr;
+        int rc = read_http_request(client, req, rerr);
+        if (rc != 0) {
+            send_error(client, rc, "Bad Request", rerr);
+            continue;
+        }
+        if (req.method == "OPTIONS") {
+            send_all(client, std::string("HTTP/1.1 204 No Content\r\n") + kCors + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+            continue;
+        }
+        if (req.path == "/health" && req.method == "GET") {
+            Json h = Json::object();
+            h.set("status", "ok");
+            h.set("model", opts.model_alias);
+            h.set("loaded", eng != nullptr);
+            h.set("vision", opts.vision != nullptr);
+            send_json(client, 200, "OK", h);
+            continue;
+        }
+        if (!check_auth(req, opts.api_key)) {
+            send_error(client, 401, "Unauthorized", "invalid or missing bearer token", "authentication_error");
+            continue;
+        }
+        if (req.path == "/v1/models" && req.method == "GET") {
+            Json m = Json::object();
+            m.set("id", opts.model_alias);
+            m.set("object", "model");
+            m.set("created", (int64_t)std::time(nullptr));
+            m.set("owned_by", "mistral5");
+            Json arr = Json::array();
+            arr.push(std::move(m));
+            Json root = Json::object();
+            root.set("object", "list");
+            root.set("data", std::move(arr));
+            send_json(client, 200, "OK", root);
+            continue;
+        }
+
+        if (req.method != "POST") {
+            send_error(client, 405, "Method Not Allowed", "expected POST");
+            continue;
+        }
+
+        Json body;
+        std::string perr;
+        if (!Json::parse(req.body, body, &perr) || !body.is_object()) {
+            send_error(client, 400, "Bad Request", "invalid JSON body: " + perr);
+            continue;
+        }
+
+        try {
+            if (req.path == "/tokenize") {
+                const Json* content = body.find("content");
+                if (!content || !content->is_string()) { send_error(client, 400, "Bad Request", "missing content"); continue; }
+                bool add_bos = body.find("add_special") ? body.find("add_special")->as_bool(false) : false;
+                auto ids = tok.encode(content->sval, add_bos, true);
+                Json arr = Json::array();
+                for (int32_t id : ids) arr.push((int64_t)id);
+                Json resp = Json::object();
+                resp.set("tokens", std::move(arr));
+                send_json(client, 200, "OK", resp);
+                continue;
+            }
+            if (req.path == "/detokenize") {
+                const Json* tokens = body.find("tokens");
+                if (!tokens || !tokens->is_array()) { send_error(client, 400, "Bad Request", "missing tokens array"); continue; }
+                std::vector<int32_t> ids;
+                for (const auto& t : tokens->arr) ids.push_back((int32_t)t.as_int(0));
+                Json resp = Json::object();
+                resp.set("content", tok.decode(ids, false));
+                send_json(client, 200, "OK", resp);
+                continue;
+            }
+            if (req.path == "/apply-template") {
+                const Json* msgs = body.find("messages");
+                if (!msgs) { send_error(client, 400, "Bad Request", "missing messages"); continue; }
+                const Json* tools = body.find("tools");
+                ChatOptions copts = chat_options_from_request(body, opts.default_effort);
+                std::vector<std::string> img_urls;
+                auto pieces = render_chat(*msgs, tools, copts, img_urls);
+                Json resp = Json::object();
+                resp.set("prompt", flatten_prompt(pieces));
+                send_json(client, 200, "OK", resp);
+                continue;
+            }
+
+            if (req.path != "/v1/chat/completions" && req.path != "/v1/completions") {
+                send_error(client, 404, "Not Found", "unknown endpoint: " + req.path);
+                continue;
+            }
+
+            const bool is_chat = (req.path == "/v1/chat/completions");
+            const bool stream  = body.find("stream") ? body.find("stream")->as_bool(false) : false;
+            bool include_usage = false;
+            if (const Json* so = body.find("stream_options"); so && so->is_object()) {
+                if (const Json* iu = so->find("include_usage")) include_usage = iu->as_bool(false);
+            }
+
+            int max_tokens = 32768;
+            if (const Json* mt = body.find("max_completion_tokens"); mt && mt->is_number()) max_tokens = (int)mt->as_int(max_tokens);
+            else if (const Json* mt = body.find("max_tokens"); mt && mt->is_number()) max_tokens = (int)mt->as_int(max_tokens);
+            if (max_tokens < 1) max_tokens = 1;
+
+            SampleParams sp = parse_sampling(body, opts.default_sampling);
+            std::vector<std::string> stops = parse_stops(body);
+            const Json* tools = is_chat ? body.find("tools") : nullptr;
+            const bool has_tools = (tools && tools->is_array() && !tools->arr.empty());
+
+            // 1. Build prompt tokens (and optional multimodal BF16 embeddings if images present)
+            std::vector<int32_t> prompt_ids;
+            std::vector<uint16_t> prompt_embeds;
+            bool has_images = false;
+
+            std::lock_guard<std::mutex> lk(eng_mtx);
+            Engine& e = ensure_engine();
+            const int dim = e.config().dim;
+            const uint16_t* emb_table = e.weights().tok_embeddings();
+
+            if (is_chat) {
+                const Json* msgs = body.find("messages");
+                if (!msgs) { send_error(client, 400, "Bad Request", "missing messages"); continue; }
+                ChatOptions copts = chat_options_from_request(body, opts.default_effort);
+                std::vector<std::string> img_urls;
+                auto pieces = render_chat(*msgs, tools, copts, img_urls);
+
+                std::vector<EncodedImage> encoded_imgs;
+                if (!img_urls.empty()) {
+                    if (!opts.vision) {
+                        send_error(client, 400, "Bad Request", "server started without --vision; cannot process image_url");
+                        continue;
+                    }
+                    has_images = true;
+                    for (const auto& u : img_urls) {
+                        encoded_imgs.push_back(opts.vision->encode_url(u, false));
+                    }
+                }
+
+                for (const auto& p : pieces) {
+                    if (p.image_idx >= 0) {
+                        const auto& im = encoded_imgs[(size_t)p.image_idx];
+                        const int32_t tok_img   = e.config().vis_img_tok;
+                        const int32_t tok_break = e.config().vis_img_break_tok;
+                        const int32_t tok_end   = e.config().vis_img_end_tok;
+                        for (int r = 0; r < im.nrows; ++r) {
+                            for (int c = 0; c < im.ncols; ++c) {
+                                prompt_ids.push_back(tok_img);
+                                const uint16_t* vptr = im.embd_bf16.data() + (size_t)(r * im.ncols + c) * dim;
+                                prompt_embeds.insert(prompt_embeds.end(), vptr, vptr + dim);
+                            }
+                            int32_t sep = (r + 1 < im.nrows) ? tok_break : tok_end;
+                            prompt_ids.push_back(sep);
+                            const uint16_t* sptr = emb_table + (size_t)sep * dim;
+                            prompt_embeds.insert(prompt_embeds.end(), sptr, sptr + dim);
+                        }
+                    } else {
+                        auto seg = tok.encode(p.text, false, p.special);
+                        for (int32_t id : seg) {
+                            prompt_ids.push_back(id);
+                            if (has_images) {
+                                const uint16_t* ptr = emb_table + (size_t)id * dim;
+                                prompt_embeds.insert(prompt_embeds.end(), ptr, ptr + dim);
+                            }
+                        }
+                    }
+                }
+            } else {
+                const Json* pr = body.find("prompt");
+                if (!pr || !pr->is_string()) { send_error(client, 400, "Bad Request", "missing prompt"); continue; }
+                prompt_ids = tok.encode(pr->sval, true, true);
+            }
+
+            if (prompt_ids.empty()) { send_error(client, 400, "Bad Request", "empty prompt"); continue; }
+            const int ctx_avail = e.options().max_ctx - (int)prompt_ids.size() - 4;
+            if (ctx_avail < 1) {
+                send_error(client, 400, "Bad Request",
+                           "prompt length (" + std::to_string(prompt_ids.size()) +
+                           ") exceeds context window (" + std::to_string(e.options().max_ctx) + ")");
+                continue;
+            }
+            if (max_tokens > ctx_avail) max_tokens = ctx_avail;
+
+            // 2. Prefill with hybrid KV+GDP prefix cache (text-only prompts)
+            e.set_sample_params(sp);
+            const bool use_mtp = (opts.mtp_draft > 0 && e.has_mtp());
+            int cached_toks = 0;
+            auto t_pre0 = clock_t_::now();
+            int32_t next_tok = 0;
+            if (!has_images) {
+                cached_toks = e.restore_longest_prefix(prompt_ids);
+                next_tok = e.prefill(prompt_ids.data() + cached_toks,
+                                     (int)prompt_ids.size() - cached_toks, use_mtp, true);
+                if (prompt_ids.size() >= 32) {
+                    e.save_prefix(prompt_ids);
+                }
+            } else {
+                e.reset();
+                next_tok = e.prefill_embeds(prompt_embeds.data(), prompt_ids.data(),
+                                            (int)prompt_ids.size(), use_mtp, true);
+            }
+            if (opts.cache_rebalance) {
+                e.rebalance_expert_cache(24, 0.5f);
+            }
+            const double prefill_ms = ms_since(t_pre0);
+
+            // 3. Decode loop (SSE streaming or buffered)
+            const std::string req_id = random_id(is_chat ? "chatcmpl" : "cmpl");
+            const int64_t created = (int64_t)std::time(nullptr);
+            StreamParser parser(has_tools, stops);
+            EventStream sse(client);
+            if (stream) {
+                sse.start();
+                if (is_chat) {
+                    Json delta = Json::object();
+                    delta.set("role", "assistant");
+                    Json ch = Json::object();
+                    ch.set("index", 0);
+                    ch.set("delta", std::move(delta));
+                    ch.set("finish_reason", nullptr);
+                    Json choices = Json::array();
+                    choices.push(std::move(ch));
+                    Json chunk = Json::object();
+                    chunk.set("id", req_id);
+                    chunk.set("object", "chat.completion.chunk");
+                    chunk.set("created", created);
+                    chunk.set("model", opts.model_alias);
+                    chunk.set("choices", std::move(choices));
+                    sse.send(chunk);
+                }
+            }
+
+            std::string acc_reasoning, acc_content;
+            std::vector<ToolCall> acc_tools;
+            int comp_toks = 0;
+            int next_rb = 48;
+            bool hit_stop = false;
+            bool hit_eos  = false;
+            auto t_dec0 = clock_t_::now();
+
+            auto emit_delta = [&](const StreamParser::Delta& d) {
+                acc_reasoning += d.reasoning;
+                acc_content   += d.content;
+                for (const auto& tc : d.tool_calls) acc_tools.push_back(tc);
+                if (!stream) return;
+                if (is_chat) {
+                    if (d.reasoning.empty() && d.content.empty() && d.tool_calls.empty()) return;
+                    Json delta = Json::object();
+                    if (!d.reasoning.empty()) delta.set("reasoning_content", d.reasoning);
+                    if (!d.content.empty())   delta.set("content", d.content);
+                    if (!d.tool_calls.empty()) {
+                        Json tcs = Json::array();
+                        int base_idx = (int)(acc_tools.size() - d.tool_calls.size());
+                        for (size_t i = 0; i < d.tool_calls.size(); ++i) {
+                            tcs.push(tool_call_json(d.tool_calls[i], base_idx + (int)i, true));
+                        }
+                        delta.set("tool_calls", std::move(tcs));
+                    }
+                    Json ch = Json::object();
+                    ch.set("index", 0);
+                    ch.set("delta", std::move(delta));
+                    ch.set("finish_reason", nullptr);
+                    Json choices = Json::array();
+                    choices.push(std::move(ch));
+                    Json chunk = Json::object();
+                    chunk.set("id", req_id);
+                    chunk.set("object", "chat.completion.chunk");
+                    chunk.set("created", created);
+                    chunk.set("model", opts.model_alias);
+                    chunk.set("choices", std::move(choices));
+                    sse.send(chunk);
+                } else {
+                    std::string txt = d.reasoning + d.content;
+                    if (txt.empty()) return;
+                    Json ch = Json::object();
+                    ch.set("index", 0);
+                    ch.set("text", txt);
+                    ch.set("finish_reason", nullptr);
+                    Json choices = Json::array();
+                    choices.push(std::move(ch));
+                    Json chunk = Json::object();
+                    chunk.set("id", req_id);
+                    chunk.set("object", "text_completion");
+                    chunk.set("created", created);
+                    chunk.set("model", opts.model_alias);
+                    chunk.set("choices", std::move(choices));
+                    sse.send(chunk);
+                }
+            };
+
+            auto push_token = [&](int32_t tk) -> bool {
+                if (tk == tok.eos_id()) { hit_eos = true; return false; }
+                ++comp_toks;
+                StreamParser::Delta d;
+                if (parser.feed(tok.decode_token(tk), d)) hit_stop = true;
+                emit_delta(d);
+                return !hit_stop && comp_toks < max_tokens && (!stream || sse.alive());
+            };
+
+            if (push_token(next_tok)) {
+                if (!use_mtp) {
+                    while (comp_toks < max_tokens && !hit_eos && !hit_stop && (!stream || sse.alive())) {
+                        next_tok = e.step(next_tok, true);
+                        if (!push_token(next_tok)) break;
+                        if (opts.cache_rebalance && comp_toks >= next_rb) {
+                            e.rebalance_expert_cache(4, 1.5f);
+                            next_rb += 128;
+                        }
+                    }
+                } else {
+                    std::vector<int32_t> emitted;
+                    while (comp_toks < max_tokens && !hit_eos && !hit_stop && (!stream || sse.alive())) {
+                        int acc = 0;
+                        e.spec_round(next_tok, opts.mtp_draft, emitted, acc);
+                        for (int32_t tk : emitted) {
+                            next_tok = tk;
+                            if (!push_token(tk)) break;
+                        }
+                        if (opts.cache_rebalance && comp_toks >= next_rb) {
+                            e.rebalance_expert_cache(4, 1.5f);
+                            next_rb += 128;
+                        }
+                    }
+                }
+            }
+            {
+                StreamParser::Delta d;
+                parser.finish(d);
+                emit_delta(d);
+            }
+            const double decode_ms = ms_since(t_dec0);
+            last_used = clock_t_::now();
+
+            const char* finish_reason = !acc_tools.empty() ? "tool_calls"
+                                      : (hit_eos || hit_stop) ? "stop"
+                                      : "length";
+
+            std::printf("[server] %s prompt=%zu(cached=%d) gen=%d | pre=%.0fms dec=%.0fms (%.1f tok/s) finish=%s\n",
+                        req.path.c_str(), prompt_ids.size(), cached_toks, comp_toks,
+                        prefill_ms, decode_ms,
+                        decode_ms > 0 ? comp_toks * 1000.0 / decode_ms : 0.0,
+                        finish_reason);
+            std::fflush(stdout);
+
+            if (stream) {
+                Json ch = Json::object();
+                ch.set("index", 0);
+                if (is_chat) ch.set("delta", Json::object());
+                else         ch.set("text", "");
+                ch.set("finish_reason", finish_reason);
+                Json choices = Json::array();
+                choices.push(std::move(ch));
+                Json chunk = Json::object();
+                chunk.set("id", req_id);
+                chunk.set("object", is_chat ? "chat.completion.chunk" : "text_completion");
+                chunk.set("created", created);
+                chunk.set("model", opts.model_alias);
+                chunk.set("choices", std::move(choices));
+                if (include_usage) chunk.set("usage", usage_json((int)prompt_ids.size(), comp_toks, prefill_ms, decode_ms, cached_toks));
+                sse.send(chunk);
+                sse.end();
+            } else if (is_chat) {
+                Json msg = Json::object();
+                msg.set("role", "assistant");
+                msg.set("content", acc_content);
+                if (!acc_reasoning.empty()) msg.set("reasoning_content", acc_reasoning);
+                if (!acc_tools.empty()) {
+                    Json tcs = Json::array();
+                    for (size_t i = 0; i < acc_tools.size(); ++i) tcs.push(tool_call_json(acc_tools[i], (int)i, false));
+                    msg.set("tool_calls", std::move(tcs));
+                }
+                Json ch = Json::object();
+                ch.set("index", 0);
+                ch.set("message", std::move(msg));
+                ch.set("finish_reason", finish_reason);
+                Json choices = Json::array();
+                choices.push(std::move(ch));
+                Json resp = Json::object();
+                resp.set("id", req_id);
+                resp.set("object", "chat.completion");
+                resp.set("created", created);
+                resp.set("model", opts.model_alias);
+                resp.set("choices", std::move(choices));
+                resp.set("usage", usage_json((int)prompt_ids.size(), comp_toks, prefill_ms, decode_ms, cached_toks));
+                send_json(client, 200, "OK", resp);
+            } else {
+                Json ch = Json::object();
+                ch.set("index", 0);
+                ch.set("text", acc_reasoning + acc_content);
+                ch.set("finish_reason", finish_reason);
+                Json choices = Json::array();
+                choices.push(std::move(ch));
+                Json resp = Json::object();
+                resp.set("id", req_id);
+                resp.set("object", "text_completion");
+                resp.set("created", created);
+                resp.set("model", opts.model_alias);
+                resp.set("choices", std::move(choices));
+                resp.set("usage", usage_json((int)prompt_ids.size(), comp_toks, prefill_ms, decode_ms, cached_toks));
+                send_json(client, 200, "OK", resp);
+            }
+        } catch (const std::exception& ex) {
+            send_error(client, 500, "Internal Server Error", ex.what(), "server_error");
+        }
+    }
+
+    stop_idle.store(true);
+    if (idle_thread.joinable()) idle_thread.join();
+    ::closesocket(listen_sock);
+    return 0;
+}
+
+} // namespace mistral5
