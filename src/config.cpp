@@ -1,6 +1,7 @@
 #include "config.h"
 #include "common.h"
 #include "json.h"
+#include "moe_dispatch.h"
 
 #include <fstream>
 #include <sstream>
@@ -151,6 +152,32 @@ Mistral5Config Mistral5Config::load_params_json(const std::string& path) {
 
     if (c.wr_streams != 3 || c.n_kv_heads != 1 || c.gdp_conv_kernel != 4 || c.gdp_num_hh != 3) {
         throw std::runtime_error("unexpected NemoChonk structural parameters");
+    }
+    if (c.dim <= 0 || (c.dim % 128) != 0 || c.vocab_size <= 0 || c.n_heads <= 0) {
+        throw std::runtime_error("invalid dim / vocab_size / n_heads in params.json");
+    }
+    if (c.head_dim != 64 && c.head_dim != 128 && c.head_dim != 256) {
+        throw std::runtime_error(strfmt("unsupported head_dim=%d (supported: 64, 128, 256)", c.head_dim));
+    }
+    if (c.n_gdp > 0) {
+        if ((c.gdp_qk_dim != 64 && c.gdp_qk_dim != 128) ||
+            c.gdp_v_dim <= 0 || c.gdp_v_dim > 128 || (c.gdp_v_dim % 16) != 0 ||
+            c.gdp_qk_heads <= 0 || c.gdp_v_heads <= 0 || (c.gdp_v_heads % c.gdp_qk_heads) != 0) {
+            throw std::runtime_error("unsupported GDP dimensions in params.json");
+        }
+    }
+    if (c.n_attn > 0) {
+        if (c.dsa_head_dim <= 0 || (c.dsa_head_dim % 32) != 0 || c.dsa_n_heads <= 0 || c.dsa_topk <= 0) {
+            throw std::runtime_error("unsupported DSA dimensions in params.json");
+        }
+    }
+    if (c.n_moe > 0 || c.has_mtp) {
+        if (c.n_experts <= 0 || c.n_experts > 512 ||
+            c.top_k <= 0 || c.top_k > kMaxTopK || c.top_k > c.n_experts ||
+            c.expert_latent <= 0 || c.expert_latent > kMaxLatent || (c.expert_latent % 128) != 0 ||
+            c.expert_hidden <= 0 || (c.expert_hidden % 128) != 0) {
+            throw std::runtime_error("unsupported MoE dimensions or kernel limits exceeded in params.json");
+        }
     }
     return c;
 }

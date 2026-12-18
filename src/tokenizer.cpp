@@ -334,15 +334,18 @@ static std::vector<std::string> tekken_pretokenize(const std::string& text) {
             chunks.push_back(text.substr(offs[start], offs[i] - offs[start]));
             continue;
         }
-        // 2. Numbers: groups of 3 from the right (\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})))
+        // 2. Numbers: groups of 3 from the right (\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))) in O(L) linear time
         if (is_N(i)) {
             size_t j = i;
             while (j < n && is_N(j)) ++j;
-            size_t rem = j - i;
-            size_t take = rem % 3;
+            size_t take = (j - i) % 3;
             if (take == 0) take = 3;
-            i += take;
-            chunks.push_back(text.substr(offs[start], offs[i] - offs[start]));
+            while (i < j) {
+                size_t s_idx = i;
+                i += take;
+                chunks.push_back(text.substr(offs[s_idx], offs[i] - offs[s_idx]));
+                take = 3;
+            }
             continue;
         }
         // 3. Whitespace + newlines: \s*[\r\n]+ | \s+(?!\S) | \s+

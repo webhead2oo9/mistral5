@@ -1,10 +1,12 @@
 ﻿#pragma once
 
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -52,7 +54,13 @@ struct Json {
     }
     int64_t as_int(int64_t def = 0) const {
         if (type == Type::Int) return ival;
-        if (type == Type::Float) return (int64_t)fval;
+        if (type == Type::Float) {
+            if (!std::isfinite(fval)) return def;
+            constexpr double kMinI64 = -9223372036854775808.0; // -2^63 (exact in IEEE-754)
+            constexpr double kMaxI64 =  9223372036854774784.0; // largest double < 2^63
+            if (fval < kMinI64 || fval > kMaxI64) return def;
+            return static_cast<int64_t>(fval);
+        }
         return def;
     }
     bool as_bool(bool def = false) const {
@@ -326,13 +334,23 @@ struct Json {
                 std::string num = input.substr(start, pos - start);
                 if (is_float) {
                     char* endp = nullptr;
-                    dst = Json(std::strtod(num.c_str(), &endp));
-                    if (!endp || *endp != '\0') return fail("Invalid float");
+                    errno = 0;
+                    double dv = std::strtod(num.c_str(), &endp);
+                    if (!endp || *endp != '\0' || !std::isfinite(dv)) return fail("Invalid float");
+                    dst = Json(dv);
                 } else {
                     char* endp = nullptr;
+                    errno = 0;
                     long long iv = std::strtoll(num.c_str(), &endp, 10);
                     if (!endp || *endp != '\0') return fail("Invalid int");
-                    dst = Json((int64_t)iv);
+                    if (errno == ERANGE) {
+                        errno = 0;
+                        double dv = std::strtod(num.c_str(), &endp);
+                        if (!endp || *endp != '\0' || !std::isfinite(dv)) return fail("Number out of range");
+                        dst = Json(dv);
+                    } else {
+                        dst = Json((int64_t)iv);
+                    }
                 }
                 return true;
             }

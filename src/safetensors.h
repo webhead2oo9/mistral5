@@ -19,8 +19,22 @@ struct StTensorInfo {
 
     int64_t numel() const {
         int64_t p = 1;
-        for (int64_t s : shape) p *= s;
+        for (int64_t s : shape) {
+            if (s < 0) return -1;
+            if (s != 0 && p > INT64_MAX / s) return -1;
+            p *= s;
+        }
         return p;
+    }
+    static size_t dtype_elem_bytes(StDtype dt) {
+        switch (dt) {
+            case StDtype::F32: return 4;
+            case StDtype::F16:
+            case StDtype::BF16: return 2;
+            case StDtype::U8:
+            case StDtype::F8_E4M3: return 1;
+            default: return 0;
+        }
     }
 };
 
@@ -39,9 +53,11 @@ public:
     const StTensorInfo& require(const std::string& name) const;
     const StTensorInfo* find(const std::string& name) const;
 
-    // Thread-safe exact read of a tensor's raw bytes into dst (must have >= info.nbytes capacity)
-    void read_raw(const StTensorInfo& info, void* dst) const;
-    void read_raw(const std::string& name, void* dst) const { read_raw(require(name), dst); }
+    // Thread-safe exact read of a tensor's raw bytes into dst (optional max_bytes bounds check)
+    void read_raw(const StTensorInfo& info, void* dst, size_t max_bytes = 0) const;
+    void read_raw(const std::string& name, void* dst, size_t max_bytes = 0) const {
+        read_raw(require(name), dst, max_bytes);
+    }
 
     // Convenience: read any F32 or BF16 tensor into host float vector
     std::vector<float> read_as_f32(const std::string& name) const;

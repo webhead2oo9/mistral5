@@ -74,23 +74,24 @@ __global__ void vit_attn_kernel(const float* __restrict__ Q,
     const float inv_sqrt_hd = rsqrtf(static_cast<float>(head_dim));
 
     const float qd = Q[((size_t)qi * n_heads + h) * head_dim + d];
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8]; // double-buffered to avoid WAR race across kj iterations
 
     float m = -FLT_MAX;
     float l = 0.0f;
     float acc = 0.0f;
 
     for (int kj = 0; kj < N; ++kj) {
+        const int rbuf = kj & 1;
         const size_t koff = ((size_t)kj * n_heads + h) * head_dim + d;
         float prod = qd * K[koff];
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
@@ -232,7 +233,7 @@ VisionEncoder::~VisionEncoder() = default;
 
 EncodedImage VisionEncoder::encode_bytes(std::span<const uint8_t> bytes) {
     const uint64_t h = hash_bytes64(bytes);
-    {
+    if (h != 0) {
         std::lock_guard<std::mutex> lk(cache_mtx_);
         for (auto it = cache_.begin(); it != cache_.end(); ++it) {
             if (it->hash == h && it->size == bytes.size()) {
@@ -243,13 +244,7 @@ EncodedImage VisionEncoder::encode_bytes(std::span<const uint8_t> bytes) {
         }
     }
     RgbImage rgb = decode_image_bytes(bytes);
-    EncodedImage out = encode_rgb(rgb, h);
-    {
-        std::lock_guard<std::mutex> lk(cache_mtx_);
-        if (cache_.size() >= 16) cache_.pop_back();
-        cache_.push_front({h, bytes.size(), out});
-    }
-    return out;
+    return encode_rgb(rgb, h);
 }
 
 EncodedImage VisionEncoder::encode_url(std::string_view url, bool allow_file) {
@@ -258,9 +253,26 @@ EncodedImage VisionEncoder::encode_url(std::string_view url, bool allow_file) {
 }
 
 EncodedImage VisionEncoder::encode_rgb(const RgbImage& img, uint64_t hash) {
+    const size_t key_size = img.rgb.size();
+    if (hash != 0) {
+        std::lock_guard<std::mutex> lk(cache_mtx_);
+        for (auto it = cache_.begin(); it != cache_.end(); ++it) {
+            if (it->hash == hash && it->size == key_size) {
+                EncodedImage out = it->img;
+                cache_.splice(cache_.begin(), cache_, it);
+                return out;
+            }
+        }
+    }
     int ncols = 0, nrows = 0;
     RgbImage resized = resize_for_pixtral(img, ncols, nrows);
-    return run_vit(resized, ncols, nrows, hash);
+    EncodedImage out = run_vit(resized, ncols, nrows, hash);
+    if (hash != 0) {
+        std::lock_guard<std::mutex> lk(cache_mtx_);
+        if (cache_.size() >= 16) cache_.pop_back();
+        cache_.push_front({hash, key_size, out});
+    }
+    return out;
 }
 
 EncodedImage VisionEncoder::run_vit(const RgbImage& resized, int ncols, int nrows, uint64_t hash) {
@@ -295,12 +307,25 @@ EncodedImage VisionEncoder::run_vit(const RgbImage& resized, int ncols, int nrow
 
     int prev_dev = 0;
     CUDA_CHECK(cudaGetDevice(&prev_dev));
+    struct DevGuard {
+        int prev;
+        ~DevGuard() { cudaSetDevice(prev); }
+    } dev_guard{prev_dev};
     CUDA_CHECK(cudaSetDevice(device_));
-    cudaStream_t s = nullptr;
-    cublasHandle_t cublas = nullptr;
-    CUDA_CHECK(cudaStreamCreate(&s));
-    CUBLAS_CHECK(cublasCreate(&cublas));
-    CUBLAS_CHECK(cublasSetStream(cublas, s));
+
+    struct StreamCublasGuard {
+        cudaStream_t   s      = nullptr;
+        cublasHandle_t cublas = nullptr;
+        ~StreamCublasGuard() {
+            if (cublas) cublasDestroy(cublas);
+            if (s)      cudaStreamDestroy(s);
+        }
+    } sc;
+    CUDA_CHECK(cudaStreamCreate(&sc.s));
+    CUBLAS_CHECK(cublasCreate(&sc.cublas));
+    CUBLAS_CHECK(cublasSetStream(sc.cublas, sc.s));
+    cudaStream_t   s      = sc.s;
+    cublasHandle_t cublas = sc.cublas;
 
     EncodedImage res;
     res.ncols = ncols;
@@ -402,10 +427,6 @@ EncodedImage VisionEncoder::run_vit(const RgbImage& resized, int ncols, int nrow
         CUDA_CHECK(cudaMemcpyAsync(res.embd_bf16.data(), d_x_bf16, res.embd_bf16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
     }
-
-    cublasDestroy(cublas);
-    cudaStreamDestroy(s);
-    CUDA_CHECK(cudaSetDevice(prev_dev));
 
     res.encode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return res;
