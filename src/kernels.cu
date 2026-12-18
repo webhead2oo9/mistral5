@@ -347,9 +347,20 @@ void launch_bf16_matvec_T(const DenseMat& W, const float* x, float* y, int T, cu
         case 3: dispatch_matvec_T<3>(W, x, y, out_rows, s, d_xq_scratch, prequantized_xq); break;
         case 4: dispatch_matvec_T<4>(W, x, y, out_rows, s, d_xq_scratch, prequantized_xq); break;
         default: {
-            for (int t = 0; t < T; ++t) {
-                dispatch_matvec_T<1>(W, x + (size_t)t * W.cols, y + (size_t)t * out_rows,
-                                     out_rows, s, d_xq_scratch, false);
+            const size_t nb_col = (size_t)(W.cols >> 5);
+            for (int t = 0; t < T; ) {
+                int rem = T - t;
+                int sub = (rem >= 4) ? 4 : rem;
+                const float* xt = x + (size_t)t * W.cols;
+                float*       yt = y + (size_t)t * out_rows;
+                DenseQ8Act32* xqt = (d_xq_scratch && prequantized_xq) ? (d_xq_scratch + (size_t)t * nb_col) : d_xq_scratch;
+                switch (sub) {
+                    case 4: dispatch_matvec_T<4>(W, xt, yt, out_rows, s, xqt, prequantized_xq); break;
+                    case 3: dispatch_matvec_T<3>(W, xt, yt, out_rows, s, xqt, prequantized_xq); break;
+                    case 2: dispatch_matvec_T<2>(W, xt, yt, out_rows, s, xqt, prequantized_xq); break;
+                    default: dispatch_matvec_T<1>(W, xt, yt, out_rows, s, xqt, prequantized_xq); break;
+                }
+                t += sub;
             }
             break;
         }
@@ -1320,7 +1331,7 @@ __global__ void sdsa_attn_splitk_kernel(const float* __restrict__ q,
     const float qd = q[((size_t)t * n_heads + h) * head_dim + d];
     const float inv_sqrt_hd = rsqrtf((float)head_dim);
 
-    __shared__ float s_red[8]; // head_dim <= 256 -> <= 8 warps
+    __shared__ float s_red[2][8]; // double-buffered to eliminate WAR race across iterations (head_dim <= 256 -> <= 8 warps)
     const int wid = d >> 5;
     const int lane = d & 31;
     const int n_warps = head_dim >> 5;
@@ -1330,16 +1341,17 @@ __global__ void sdsa_attn_splitk_kernel(const float* __restrict__ q,
     float acc = 0.0f;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
         int j = use_sparse ? sp_t[idx] : idx;
         float prod = qd * __half2float(k_cache[(size_t)j * head_dim + d]);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
@@ -1434,7 +1446,7 @@ __global__ void sdsa_attn_splitk_q8_kernel(const float* __restrict__ q,
     const float qd = q[((size_t)t * n_heads + h) * head_dim + d];
     const float inv_sqrt_hd = rsqrtf((float)head_dim);
 
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
     const int wid = d >> 5;
     const int lane = d & 31;
     const int n_warps = head_dim >> 5;
@@ -1444,17 +1456,18 @@ __global__ void sdsa_attn_splitk_q8_kernel(const float* __restrict__ q,
     float acc = 0.0f;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
         int j = use_sparse ? sp_t[idx] : idx;
         float ks = __half2float(k_sc[(size_t)j * n_warps + wid]);
         float prod = qd * ((float)k_q8[(size_t)j * head_dim + d] * ks);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
@@ -1483,6 +1496,589 @@ void launch_sdsa_attn_decode_q8(const float* q,
     sdsa_attn_splitk_q8_kernel<<<g1, head_dim, 0, s>>>(
         q, k_q8, k_sc, v_q8, v_sc, sel_pos, d_pos, dsa_topk, split_buf, n_heads, head_dim);
     dim3 g2(n_heads, T);
+    sdsa_attn_reduce_kernel<<<g2, head_dim, 0, s>>>(split_buf, attn_out, n_heads, head_dim);
+}
+
+// ============================================================================
+// 4b. Multi-Slot Continuous-Batching GDP & SDSA Decode Kernels (B Independent Slots)
+// ============================================================================
+__global__ void gdp_conv1d_silu_batch_kernel(float* __restrict__ conv_hist_base,
+                                             size_t slot_hist_stride,
+                                             const int32_t* __restrict__ d_slots,
+                                             const float* __restrict__ x_in,
+                                             const float* __restrict__ cw,
+                                             float* __restrict__ x_out,
+                                             int channels, int k)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= channels) return;
+    const int b = blockIdx.y;
+    const int sl = d_slots[b];
+    float* hist = conv_hist_base + (size_t)sl * slot_hist_stride;
+    const float xn = x_in[(size_t)b * channels + c];
+    if (k == 4) {
+        const float w0 = cw[(size_t)c * 4 + 0];
+        const float w1 = cw[(size_t)c * 4 + 1];
+        const float w2 = cw[(size_t)c * 4 + 2];
+        const float w3 = cw[(size_t)c * 4 + 3];
+        const float h0 = hist[(size_t)0 * channels + c];
+        const float h1 = hist[(size_t)1 * channels + c];
+        const float h2 = hist[(size_t)2 * channels + c];
+        const float sum = fmaf(w3, xn, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
+        x_out[(size_t)b * channels + c] = dev_silu(sum);
+        hist[(size_t)0 * channels + c] = h1;
+        hist[(size_t)1 * channels + c] = h2;
+        hist[(size_t)2 * channels + c] = xn;
+    } else {
+        float sum = cw[(size_t)c * k + (k - 1)] * xn;
+        for (int i = 0; i < k - 1; ++i) {
+            sum = fmaf(cw[(size_t)c * k + i], hist[(size_t)i * channels + c], sum);
+        }
+        x_out[(size_t)b * channels + c] = dev_silu(sum);
+        for (int i = 0; i < k - 2; ++i) {
+            hist[(size_t)i * channels + c] = hist[(size_t)(i + 1) * channels + c];
+        }
+        if (k > 1) hist[(size_t)(k - 2) * channels + c] = xn;
+    }
+}
+
+void launch_gdp_conv1d_silu_batch(float* conv_hist_base, size_t slot_hist_stride,
+                                  const int32_t* d_slots,
+                                  const float* x_in, const float* cw, float* x_out,
+                                  int channels, int k, int B, cudaStream_t s)
+{
+    constexpr int kBlk = 64;
+    dim3 g((channels + kBlk - 1) / kBlk, B);
+    gdp_conv1d_silu_batch_kernel<<<g, kBlk, 0, s>>>(
+        conv_hist_base, slot_hist_stride, d_slots, x_in, cw, x_out, channels, k);
+}
+
+template <int QK_D>
+__global__ void gdp_recur_step_batch_kernel(float* __restrict__ S_base,
+                                            size_t slot_S_stride,
+                                            const int32_t* __restrict__ d_slots,
+                                            const float* __restrict__ q,
+                                            const float* __restrict__ k,
+                                            const float* __restrict__ v,
+                                            const float* __restrict__ dec_raw,
+                                            const float* __restrict__ beta_raw,
+                                            const float* __restrict__ a_log,
+                                            const float* __restrict__ dt_bias,
+                                            float* __restrict__ o_out,
+                                            int qk_heads, int v_heads, int v_dim, int nh,
+                                            float decay_lb)
+{
+    const int h  = blockIdx.x;
+    const int b  = blockIdx.y;
+    const int j  = threadIdx.x;
+    if (h >= v_heads || j >= v_dim) return;
+
+    const int sl = d_slots[b];
+    const int group_rep = v_heads / qk_heads;
+    const int qkh = h / group_rep;
+
+    const float* qb    = q        + (size_t)b * qk_heads * QK_D;
+    const float* kb    = k        + (size_t)b * qk_heads * nh * QK_D;
+    const float* vb    = v        + (size_t)b * v_heads  * nh * v_dim;
+    const float* decb  = dec_raw  + (size_t)b * v_heads;
+    const float* betab = beta_raw + (size_t)b * v_heads  * nh;
+    float*       ob    = o_out    + (size_t)b * v_heads  * v_dim;
+
+    extern __shared__ float smem[];
+    float* s_q = smem;
+    float* s_k = smem + QK_D;
+
+    for (int i = j; i < QK_D; i += v_dim) s_q[i] = qb[(size_t)qkh * QK_D + i];
+    for (int u = 0; u < nh; ++u) {
+        const float* kp = kb + (size_t)(qkh * nh + u) * QK_D;
+        for (int i = j; i < QK_D; i += v_dim) s_k[u * QK_D + i] = kp[i];
+    }
+    __syncthreads();
+
+    float ld = -expf(a_log[h]) * dev_softplus(decb[h] + dt_bias[h]);
+    if (decay_lb < 0.0f && ld < decay_lb) ld = decay_lb;
+    float g_decay = expf(ld);
+
+    float* S_h = S_base + (size_t)sl * slot_S_stride + (size_t)h * QK_D * v_dim;
+    float col[QK_D];
+    #pragma unroll
+    for (int i = 0; i < QK_D; ++i) {
+        col[i] = S_h[i * v_dim + j] * g_decay;
+    }
+
+    for (int u = 0; u < nh; ++u) {
+        float beta = dev_sigmoid(betab[h * nh + u]);
+        const float* ku = s_k + u * QK_D;
+        float v_pred = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < QK_D; ++i) v_pred = fmaf(col[i], ku[i], v_pred);
+        float diff = (vb[(size_t)(h * nh + u) * v_dim + j] - v_pred) * beta;
+        #pragma unroll
+        for (int i = 0; i < QK_D; ++i) col[i] = fmaf(ku[i], diff, col[i]);
+    }
+
+    float out_val = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < QK_D; ++i) {
+        out_val = fmaf(col[i], s_q[i], out_val);
+        S_h[i * v_dim + j] = col[i];
+    }
+    ob[(size_t)h * v_dim + j] = out_val;
+}
+
+void launch_gdp_recur_step_batch(float* S_base, size_t slot_S_stride,
+                                 const int32_t* d_slots,
+                                 const float* q, const float* k, const float* v,
+                                 const float* dec_raw, const float* beta_raw,
+                                 const float* a_log, const float* dt_bias,
+                                 float* o_out,
+                                 int qk_heads, int v_heads, int qk_dim, int v_dim,
+                                 int nh, float decay_lb, int B, cudaStream_t s)
+{
+    size_t smem = (size_t)(1 + nh) * qk_dim * sizeof(float);
+    dim3 g(v_heads, B);
+    if (qk_dim == 64) {
+        gdp_recur_step_batch_kernel<64><<<g, v_dim, smem, s>>>(
+            S_base, slot_S_stride, d_slots, q, k, v, dec_raw, beta_raw, a_log, dt_bias, o_out,
+            qk_heads, v_heads, v_dim, nh, decay_lb);
+    } else {
+        gdp_recur_step_batch_kernel<128><<<g, v_dim, smem, s>>>(
+            S_base, slot_S_stride, d_slots, q, k, v, dec_raw, beta_raw, a_log, dt_bias, o_out,
+            qk_heads, v_heads, v_dim, nh, decay_lb);
+    }
+}
+
+__global__ void kv_store_f16_batch_kernel(const float* __restrict__ k,
+                                          const float* __restrict__ v,
+                                          const float* __restrict__ idx_k,
+                                          __half* __restrict__ k_cache_base,
+                                          __half* __restrict__ v_cache_base,
+                                          __half* __restrict__ idx_k_base,
+                                          size_t slot_kv_stride, size_t slot_idx_stride,
+                                          const int32_t* __restrict__ d_slots,
+                                          const int32_t* __restrict__ d_pos_batch,
+                                          int head_dim, int dsa_head_dim)
+{
+    const int b   = blockIdx.y;
+    const int sl  = d_slots[b];
+    const int pos = d_pos_batch[b];
+    const int i   = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < head_dim) {
+        k_cache_base[(size_t)sl * slot_kv_stride + (size_t)pos * head_dim + i] = __float2half(k[(size_t)b * head_dim + i]);
+        v_cache_base[(size_t)sl * slot_kv_stride + (size_t)pos * head_dim + i] = __float2half(v[(size_t)b * head_dim + i]);
+    }
+    if (i < dsa_head_dim) {
+        idx_k_base[(size_t)sl * slot_idx_stride + (size_t)pos * dsa_head_dim + i] = __float2half(idx_k[(size_t)b * dsa_head_dim + i]);
+    }
+}
+
+void launch_kv_store_f16_batch(const float* k, const float* v, const float* idx_k,
+                               __half* k_cache_base, __half* v_cache_base, __half* idx_k_base,
+                               size_t slot_kv_stride, size_t slot_idx_stride,
+                               const int32_t* d_slots, const int32_t* d_pos_batch,
+                               int head_dim, int dsa_head_dim, int B, cudaStream_t s)
+{
+    int n = (head_dim > dsa_head_dim) ? head_dim : dsa_head_dim;
+    dim3 g((n + 255) / 256, B);
+    kv_store_f16_batch_kernel<<<g, 256, 0, s>>>(
+        k, v, idx_k, k_cache_base, v_cache_base, idx_k_base,
+        slot_kv_stride, slot_idx_stride, d_slots, d_pos_batch, head_dim, dsa_head_dim);
+}
+
+__global__ void kv_store_q8_batch_kernel(const float* __restrict__ k,
+                                         const float* __restrict__ v,
+                                         const float* __restrict__ idx_k,
+                                         int8_t* __restrict__ k_q8_base, __half* __restrict__ k_sc_base,
+                                         int8_t* __restrict__ v_q8_base, __half* __restrict__ v_sc_base,
+                                         __half* __restrict__ idx_k_base,
+                                         size_t slot_kv_stride, size_t slot_sc_stride, size_t slot_idx_stride,
+                                         const int32_t* __restrict__ d_slots,
+                                         const int32_t* __restrict__ d_pos_batch,
+                                         int head_dim, int dsa_head_dim)
+{
+    const int blk  = blockIdx.x;
+    const int b    = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int sl   = d_slots[b];
+    const int pos  = d_pos_batch[b];
+    const int nb_hd  = head_dim >> 5;
+    const int nb_dsa = dsa_head_dim >> 5;
+
+    if (blk < nb_hd) {
+        const int d = (blk << 5) + lane;
+        const float kv = k[(size_t)b * head_dim + d];
+        const float vv = v[(size_t)b * head_dim + d];
+        float ak = fabsf(kv);
+        float av = fabsf(vv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, off));
+            av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+        }
+        const float sk = (ak > 1e-30f) ? (ak / 127.0f) : 1.0f;
+        const float sv = (av > 1e-30f) ? (av / 127.0f) : 1.0f;
+        int qk = max(-127, min(127, __float2int_rn(kv / sk)));
+        int qv = max(-127, min(127, __float2int_rn(vv / sv)));
+        k_q8_base[(size_t)sl * slot_kv_stride + (size_t)pos * head_dim + d] = (int8_t)qk;
+        v_q8_base[(size_t)sl * slot_kv_stride + (size_t)pos * head_dim + d] = (int8_t)qv;
+        if (lane == 0) {
+            k_sc_base[(size_t)sl * slot_sc_stride + (size_t)pos * nb_hd + blk] = __float2half(sk);
+            v_sc_base[(size_t)sl * slot_sc_stride + (size_t)pos * nb_hd + blk] = __float2half(sv);
+        }
+    }
+    if (blk < nb_dsa) {
+        const int d = (blk << 5) + lane;
+        idx_k_base[(size_t)sl * slot_idx_stride + (size_t)pos * dsa_head_dim + d] = __float2half(idx_k[(size_t)b * dsa_head_dim + d]);
+    }
+}
+
+void launch_kv_store_q8_batch(const float* k, const float* v, const float* idx_k,
+                              int8_t* k_q8_base, __half* k_sc_base,
+                              int8_t* v_q8_base, __half* v_sc_base,
+                              __half* idx_k_base,
+                              size_t slot_kv_stride, size_t slot_sc_stride, size_t slot_idx_stride,
+                              const int32_t* d_slots, const int32_t* d_pos_batch,
+                              int head_dim, int dsa_head_dim, int B, cudaStream_t s)
+{
+    int nb = (head_dim > dsa_head_dim ? head_dim : dsa_head_dim) >> 5;
+    dim3 g(nb, B);
+    kv_store_q8_batch_kernel<<<g, 32, 0, s>>>(
+        k, v, idx_k, k_q8_base, k_sc_base, v_q8_base, v_sc_base, idx_k_base,
+        slot_kv_stride, slot_sc_stride, slot_idx_stride, d_slots, d_pos_batch, head_dim, dsa_head_dim);
+}
+
+__global__ void dsa_score_batch_kernel(const float* __restrict__ qi,
+                                       const float* __restrict__ wi_raw,
+                                       const __half* __restrict__ idx_k_base,
+                                       size_t slot_idx_stride,
+                                       float* __restrict__ scores,
+                                       const int32_t* __restrict__ d_slots,
+                                       const int32_t* __restrict__ d_pos_batch,
+                                       int max_n_keys, int topk,
+                                       int dsa_heads, int dsa_head_dim)
+{
+    const int b      = blockIdx.y;
+    const int n_keys = d_pos_batch[b] + 1;
+    if (n_keys <= topk) return;
+    const int j    = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (j >= n_keys) return;
+
+    const int sl = d_slots[b];
+    const float*  qi_b = qi + (size_t)b * dsa_heads * dsa_head_dim;
+    const float*  wi_b = wi_raw + (size_t)b * dsa_heads;
+    const __half* kj   = idx_k_base + (size_t)sl * slot_idx_stride + (size_t)j * dsa_head_dim;
+    const float w_scale = rsqrtf((float)(dsa_heads * dsa_head_dim));
+    float total = 0.0f;
+    for (int h = 0; h < dsa_heads; ++h) {
+        const float* qh = qi_b + (size_t)h * dsa_head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            dot = fmaf(qh[d], __half2float(kj[d]), dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        if (lane == 0 && dot > 0.0f) {
+            total += (wi_b[h] * w_scale) * dot;
+        }
+    }
+    if (lane == 0) scores[(size_t)b * max_n_keys + j] = total;
+}
+
+void launch_dsa_score_batch(const float* qi, const float* wi_raw,
+                            const __half* idx_k_base, size_t slot_idx_stride,
+                            float* scores,
+                            const int32_t* d_slots, const int32_t* d_pos_batch,
+                            int max_n_keys, int topk,
+                            int dsa_heads, int dsa_head_dim, int B, cudaStream_t s)
+{
+    constexpr int warps = 4;
+    dim3 g((max_n_keys + warps - 1) / warps, B);
+    dsa_score_batch_kernel<<<g, warps * 32, 0, s>>>(
+        qi, wi_raw, idx_k_base, slot_idx_stride, scores, d_slots, d_pos_batch,
+        max_n_keys, topk, dsa_heads, dsa_head_dim);
+}
+
+// Fast 1-ULP exact 4-pass radix-256 warp-aggregated top-k (8x fewer memory passes than 32-step binary search!)
+__global__ void dsa_topk_batch_kernel(const float* __restrict__ scores,
+                                      int32_t* __restrict__ sel_pos,
+                                      const int32_t* __restrict__ d_pos_batch,
+                                      int max_n_keys, int topk)
+{
+    const int b      = blockIdx.y;
+    const int n_keys = d_pos_batch[b] + 1;
+    if (n_keys <= topk) return;
+
+    const float* sc_b = scores  + (size_t)b * max_n_keys;
+    int32_t*     sp_b = sel_pos + (size_t)b * topk;
+
+    __shared__ uint32_t s_hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ uint32_t s_out_idx;
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    if (tid == 0) { s_prefix = 0u; s_rem = topk; }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const uint32_t mask = (pass == 0) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        const uint32_t pref = s_prefix;
+        if (tid < 256) s_hist[tid] = 0u;
+        __syncthreads();
+
+        for (int base = 0; base < n_keys; base += blockDim.x) {
+            const int i = base + tid;
+            const bool active = (i < n_keys);
+            uint32_t u = active ? f32_to_ordered_u32(sc_b[i]) : 0u;
+            const bool match = active && ((u & mask) == pref);
+            const uint32_t m_mask = __ballot_sync(0xFFFFFFFFu, match);
+            if (match) {
+                const uint32_t digit = (u >> shift) & 0xFFu;
+                const uint32_t peers = __match_any_sync(m_mask, digit);
+                if (lane == __ffs(peers) - 1) {
+                    atomicAdd(&s_hist[digit], (uint32_t)__popc(peers));
+                }
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rem;
+            uint32_t chosen = 0u;
+            for (int d = 255; d >= 0; --d) {
+                int c = (int)s_hist[d];
+                if (c >= rem) {
+                    chosen = (uint32_t)d;
+                    break;
+                }
+                rem -= c;
+            }
+            s_prefix = pref | (chosen << shift);
+            s_rem    = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    if (tid == 0) s_out_idx = 0u;
+    __syncthreads();
+
+    for (int i = tid; i < n_keys; i += blockDim.x) {
+        if (f32_to_ordered_u32(sc_b[i]) > thresh) {
+            uint32_t dst = atomicAdd(&s_out_idx, 1u);
+            if ((int)dst < topk) sp_b[dst] = i;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int cur = (int)s_out_idx;
+        for (int i = 0; i < n_keys && cur < topk; ++i) {
+            if (f32_to_ordered_u32(sc_b[i]) == thresh) sp_b[cur++] = i;
+        }
+    }
+}
+
+void launch_dsa_topk_batch(const float* scores, int32_t* sel_pos,
+                           const int32_t* d_pos_batch, int max_n_keys,
+                           int topk, int B, cudaStream_t s)
+{
+    dim3 g(1, B);
+    dsa_topk_batch_kernel<<<g, 512, 0, s>>>(scores, sel_pos, d_pos_batch, max_n_keys, topk);
+}
+
+__global__ void sdsa_attn_splitk_batch_kernel(const float* __restrict__ q,
+                                              const __half* __restrict__ k_cache_base,
+                                              const __half* __restrict__ v_cache_base,
+                                              size_t slot_kv_stride,
+                                              const int32_t* __restrict__ sel_pos,
+                                              const int32_t* __restrict__ d_slots,
+                                              const int32_t* __restrict__ d_pos_batch,
+                                              int dsa_topk,
+                                              float* __restrict__ split_buf,
+                                              int n_heads, int head_dim)
+{
+    const int b = blockIdx.z;
+    const int s = blockIdx.y;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+
+    const int sl     = d_slots[b];
+    const int n_keys = d_pos_batch[b] + 1;
+    const bool use_sparse = (n_keys > dsa_topk);
+    const int n_sel = use_sparse ? dsa_topk : n_keys;
+
+    const int chunk = (n_sel + kSdsaSplits - 1) / kSdsaSplits;
+    const int i_beg = s * chunk;
+    const int i_end = min(n_sel, i_beg + chunk);
+
+    const size_t out_stride = (size_t)(head_dim + 2);
+    float* sb = split_buf + (((size_t)b * n_heads + h) * kSdsaSplits + s) * out_stride;
+
+    if (i_beg >= i_end) {
+        if (d == 0) { sb[head_dim] = -FLT_MAX; sb[head_dim + 1] = 0.0f; }
+        sb[d] = 0.0f;
+        return;
+    }
+
+    const __half* kc = k_cache_base + (size_t)sl * slot_kv_stride;
+    const __half* vc = v_cache_base + (size_t)sl * slot_kv_stride;
+    const int32_t* sp_b = sel_pos + (size_t)b * dsa_topk;
+    const float qd = q[((size_t)b * n_heads + h) * head_dim + d];
+    const float inv_sqrt_hd = rsqrtf((float)head_dim);
+
+    __shared__ float s_red[2][8];
+    const int wid = d >> 5;
+    const int lane = d & 31;
+    const int n_warps = head_dim >> 5;
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
+        int j = use_sparse ? sp_b[idx] : idx;
+        float prod = qd * __half2float(kc[(size_t)j * head_dim + d]);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0) s_red[rbuf][wid] = prod;
+        __syncthreads();
+        float dot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < n_warps) dot += s_red[rbuf][w];
+        }
+        float sc = dot * inv_sqrt_hd;
+        float m_new = fmaxf(m, sc);
+        float alpha = (m == -FLT_MAX) ? 0.0f : expf(m - m_new);
+        float beta  = expf(sc - m_new);
+        acc = acc * alpha + beta * __half2float(vc[(size_t)j * head_dim + d]);
+        l   = l * alpha + beta;
+        m   = m_new;
+    }
+    sb[d] = acc;
+    if (d == 0) {
+        sb[head_dim + 0] = m;
+        sb[head_dim + 1] = l;
+    }
+}
+
+void launch_sdsa_attn_decode_batch(const float* q,
+                                   const __half* k_cache_base, const __half* v_cache_base,
+                                   size_t slot_kv_stride,
+                                   const int32_t* sel_pos,
+                                   const int32_t* d_slots, const int32_t* d_pos_batch,
+                                   int dsa_topk,
+                                   float* attn_out, float* split_buf,
+                                   int n_heads, int head_dim, int B, cudaStream_t s)
+{
+    dim3 g1(n_heads, kSdsaSplits, B);
+    sdsa_attn_splitk_batch_kernel<<<g1, head_dim, 0, s>>>(
+        q, k_cache_base, v_cache_base, slot_kv_stride, sel_pos, d_slots, d_pos_batch,
+        dsa_topk, split_buf, n_heads, head_dim);
+    dim3 g2(n_heads, B);
+    sdsa_attn_reduce_kernel<<<g2, head_dim, 0, s>>>(split_buf, attn_out, n_heads, head_dim);
+}
+
+__global__ void sdsa_attn_splitk_q8_batch_kernel(const float* __restrict__ q,
+                                                 const int8_t* __restrict__ k_q8_base, const __half* __restrict__ k_sc_base,
+                                                 const int8_t* __restrict__ v_q8_base, const __half* __restrict__ v_sc_base,
+                                                 size_t slot_kv_stride, size_t slot_sc_stride,
+                                                 const int32_t* __restrict__ sel_pos,
+                                                 const int32_t* __restrict__ d_slots,
+                                                 const int32_t* __restrict__ d_pos_batch,
+                                                 int dsa_topk,
+                                                 float* __restrict__ split_buf,
+                                                 int n_heads, int head_dim)
+{
+    const int b = blockIdx.z;
+    const int s = blockIdx.y;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+
+    const int sl     = d_slots[b];
+    const int n_keys = d_pos_batch[b] + 1;
+    const bool use_sparse = (n_keys > dsa_topk);
+    const int n_sel = use_sparse ? dsa_topk : n_keys;
+
+    const int chunk = (n_sel + kSdsaSplits - 1) / kSdsaSplits;
+    const int i_beg = s * chunk;
+    const int i_end = min(n_sel, i_beg + chunk);
+
+    const size_t out_stride = (size_t)(head_dim + 2);
+    float* sb = split_buf + (((size_t)b * n_heads + h) * kSdsaSplits + s) * out_stride;
+
+    if (i_beg >= i_end) {
+        if (d == 0) { sb[head_dim] = -FLT_MAX; sb[head_dim + 1] = 0.0f; }
+        sb[d] = 0.0f;
+        return;
+    }
+
+    const int8_t* kq = k_q8_base + (size_t)sl * slot_kv_stride;
+    const __half* ks_arr = k_sc_base + (size_t)sl * slot_sc_stride;
+    const int8_t* vq = v_q8_base + (size_t)sl * slot_kv_stride;
+    const __half* vs_arr = v_sc_base + (size_t)sl * slot_sc_stride;
+    const int32_t* sp_b = sel_pos + (size_t)b * dsa_topk;
+    const float qd = q[((size_t)b * n_heads + h) * head_dim + d];
+    const float inv_sqrt_hd = rsqrtf((float)head_dim);
+
+    __shared__ float s_red[2][8];
+    const int wid = d >> 5;
+    const int lane = d & 31;
+    const int n_warps = head_dim >> 5;
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
+        int j = use_sparse ? sp_b[idx] : idx;
+        float ks = __half2float(ks_arr[(size_t)j * n_warps + wid]);
+        float prod = qd * ((float)kq[(size_t)j * head_dim + d] * ks);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0) s_red[rbuf][wid] = prod;
+        __syncthreads();
+        float dot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < n_warps) dot += s_red[rbuf][w];
+        }
+        float sc = dot * inv_sqrt_hd;
+        float m_new = fmaxf(m, sc);
+        float alpha = (m == -FLT_MAX) ? 0.0f : expf(m - m_new);
+        float beta  = expf(sc - m_new);
+        float vs = __half2float(vs_arr[(size_t)j * n_warps + wid]);
+        acc = acc * alpha + beta * ((float)vq[(size_t)j * head_dim + d] * vs);
+        l   = l * alpha + beta;
+        m   = m_new;
+    }
+    sb[d] = acc;
+    if (d == 0) {
+        sb[head_dim + 0] = m;
+        sb[head_dim + 1] = l;
+    }
+}
+
+void launch_sdsa_attn_decode_q8_batch(const float* q,
+                                      const int8_t* k_q8_base, const __half* k_sc_base,
+                                      const int8_t* v_q8_base, const __half* v_sc_base,
+                                      size_t slot_kv_stride, size_t slot_sc_stride,
+                                      const int32_t* sel_pos,
+                                      const int32_t* d_slots, const int32_t* d_pos_batch,
+                                      int dsa_topk,
+                                      float* attn_out, float* split_buf,
+                                      int n_heads, int head_dim, int B, cudaStream_t s)
+{
+    dim3 g1(n_heads, kSdsaSplits, B);
+    sdsa_attn_splitk_q8_batch_kernel<<<g1, head_dim, 0, s>>>(
+        q, k_q8_base, k_sc_base, v_q8_base, v_sc_base, slot_kv_stride, slot_sc_stride,
+        sel_pos, d_slots, d_pos_batch, dsa_topk, split_buf, n_heads, head_dim);
+    dim3 g2(n_heads, B);
     sdsa_attn_reduce_kernel<<<g2, head_dim, 0, s>>>(split_buf, attn_out, n_heads, head_dim);
 }
 

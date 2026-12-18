@@ -7,7 +7,9 @@ namespace mistral5 {
 static constexpr int kMaxLatent    = 1024; // Nano = 768, mini = 128
 static constexpr int kMaxTopK      = 16;   // Nano = 10,  mini = 4
 static constexpr int kMaxVerifyT   = 4;    // up to K=3 drafts + 1 accepted token = 4 tokens/verify
-static constexpr int kMaxBatchTopK = kMaxVerifyT * kMaxTopK; // 64 slots max across T tokens
+static constexpr int kMaxSlots     = 8;    // up to 8 concurrent continuous-batching slots
+static constexpr int kMaxBatchT    = 8;    // max batched tokens in one 3-way dispatch roundtrip
+static constexpr int kMaxBatchTopK = kMaxBatchT * kMaxTopK; // 128 slots max across B tokens
 
 enum ExpertDevice : int8_t {
     kDevGpu0 = 0, // RTX 4090
@@ -21,14 +23,14 @@ struct ExpertLoc {
 };
 
 // Shared mapped pinned-memory slot visible to GPU0 (4090), GPU1 (3060), and CPU (7950X3D).
-// Supports both T=1 single-token decode and T=2..4 batched MTP verify in ONE roundtrip per layer!
+// Supports T=1 single-token decode, T=2..4 MTP verify, and B=1..kMaxBatchT continuous batching in ONE roundtrip!
 struct alignas(64) DispatchSlot {
     volatile uint32_t req_seq;
     volatile uint32_t cpu_ack;
     volatile uint32_t gpu1_ack;
     volatile uint32_t stop_flag;
 
-    int32_t batch_T;       // 1..kMaxVerifyT
+    int32_t batch_T;       // 1..kMaxBatchT
     int32_t n_cpu;
     int32_t n_gpu1;
     int32_t latent_dim;
@@ -45,12 +47,12 @@ struct alignas(64) DispatchSlot {
     int32_t gpu1_toks[kMaxBatchTopK];
     float   gpu1_wts[kMaxBatchTopK];
 
-    alignas(64) float x_in[kMaxVerifyT * kMaxLatent];
-    alignas(64) float y_cpu[kMaxVerifyT * kMaxLatent];
-    alignas(64) float y_gpu1[kMaxVerifyT * kMaxLatent];
+    alignas(64) float x_in[kMaxBatchT * kMaxLatent];
+    alignas(64) float y_cpu[kMaxBatchT * kMaxLatent];
+    alignas(64) float y_gpu1[kMaxBatchT * kMaxLatent];
 };
 
-// GPU0-local routing result for GPU0-resident experts of the current layer (T=1..kMaxVerifyT)
+// GPU0-local routing result for GPU0-resident experts of the current layer (T=1..kMaxBatchT)
 struct Gpu0RouteBuf {
     int32_t batch_T;
     int32_t n_gpu0;

@@ -205,6 +205,21 @@ All 6 multi-turn suites were executed end-to-end against `mistral5 serve --ctx 6
 | **5. High-Temp (`1.0`) Long-Form + Revision** | 401-word 4-section WAL design note (`max_6gram_repeat=1`) → Turn 2 exact packed C `WalHeader` struct (`22 bytes`, `_Static_assert`s matching Turn 1 fields) | 2 | `124 / 694` | `89.3 – 100.6 tok/s` | **PASS** (zero repetition loops, exact byte offsets) |
 | **6. Multi-Turn Pixtral Vision** | Base64 PNG color/position ID → Turn 2 horizontal-mirror spatial reasoning (`Red left / Blue right` → `Blue left`) | 2 | — | **`100.8 – 109.2 tok/s`** | **PASS** (exact visual & spatial follow-up) |
 
+---
+
+## 10. Phase 8 — Multi-Slot Continuous Batching (`--slots 4`: 4×64K & 4×256K Concurrent Agents)
+
+- **Parity (`mini_ckpt`, 4 concurrent slots mixing dense SDSA, sparse DSA, dense→sparse mid-batch transitions, and mixed greedy + stochastic `SampleParams`)**: **`52/52` exact token-for-token match** across both FP16 KV and Q8_0 KV (including 3-way GPU 0 + GPU 1 + CPU execution and `slot0_mtp_valid=yes`).
+- **Architecture**: Multi-slot GDP + SDSA/DSA + 4-pass radix-256 top-k `_batch` kernels captured in per-`(B, sparse_bucket)` **CUDA Graphs (`batch_graphs_`)**, shared 1-slot MTP KV buffer (`6.45 GiB` total KV for 4 × 256K `--kv q8`), solo `B=1` automatic MTP `K=1` fast path, and `1024`-token interleaved chunked prefill.
+
+### Live 95.2B Nano Parallel Agent Benchmarks (`--dense q8 --kv q8 --mtp-draft 1 --vision`, `temp=1.0, min_p=0.005`)
+
+| Server Config | Expert Split (4090/3060/CPU) | KV VRAM (Free) | B=1 Solo (MTP) | B=2 Parallel (per stream) | B=4 Steady-State (per stream / peak agg) | 3 Decode + Staggered 10K NIAH |
+|---|---|---|---:|---:|---:|---|
+| **`--slots 4 --ctx 65536`** | `~155 / 116 / 241` | `1.61 GiB` | **`80.0 tok/s`** | **`49.7 – 56.9 tok/s`** (`~100+` agg) | **`33.1 – 37.7 tok/s`** (**`~151 tok/s`** peak / `132.4` wave) | **PASS** (`FALCON-7741-SIGMA`, zero bleed) |
+| **`--slots 4 --ctx 262144` (4×256K)** | **`104 / 116 / 292`** (`26.4 GiB` pinned) | **`6.45 GiB`** (`1.39 GiB` free) | **`70.6 tok/s`** | **`45.1 – 50.2 tok/s`** (`~95+` agg) | **`29.6 – 33.3 tok/s`** (**`~133 tok/s`** peak / `118.5` wave) | **PASS** (`FALCON-7741-SIGMA`, zero bleed) |
+
+
 
 
 

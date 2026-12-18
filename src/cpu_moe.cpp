@@ -196,10 +196,10 @@ void CpuMoEWorker::start(const uint8_t* ram_pool,
     w2_code_bytes_  = (size_t)ld_ * (fe_ / 2);
     w2_scale_bytes_ = (size_t)ld_ * (fe_ / 32);
 
-    partial_out_ = (float*)_aligned_malloc((size_t)n_threads_ * kMaxVerifyT * ld_ * sizeof(float), 64);
+    partial_out_ = (float*)_aligned_malloc((size_t)n_threads_ * kMaxBatchT * ld_ * sizeof(float), 64);
     mid_buf_     = (float*)_aligned_malloc((size_t)kMaxBatchTopK * fe_ * sizeof(float), 64);
     mid_q_       = _aligned_malloc((size_t)kMaxBatchTopK * (fe_ / 128) * sizeof(QActPacked4), 64);
-    cur_xq_      = _aligned_malloc((size_t)kMaxVerifyT * (ld_ / 128) * sizeof(QActPacked4), 64);
+    cur_xq_      = _aligned_malloc((size_t)kMaxBatchT * (ld_ / 128) * sizeof(QActPacked4), 64);
 
     stop_.store(false, std::memory_order_release);
     job_gen_.store(0, std::memory_order_release);

@@ -17,9 +17,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <string_view>
@@ -249,6 +252,52 @@ Json usage_json(int prompt_toks, int comp_toks, double prefill_ms, double decode
     return u;
 }
 
+struct BatchJob {
+    // Request metadata (immutable after enqueue, except embeds populated on admission)
+    bool is_chat       = true;
+    bool stream        = false;
+    bool include_usage = false;
+    bool has_tools     = false;
+    bool has_images    = false;
+    bool use_mtp       = false;
+    int  max_tokens    = 32768;
+    std::string path;
+    std::string req_id;
+    int64_t     created = 0;
+    SampleParams sp;
+    std::vector<std::string> stops;
+
+    // Input representation
+    std::vector<PromptPiece>                pieces;      // for multimodal chat (materialized on scheduler thread)
+    std::vector<std::pair<RgbImage, uint64_t>> decoded_imgs; // fetched & decoded off-scheduler on HTTP thread!
+    std::vector<int32_t>                    prompt_ids;
+    std::vector<uint16_t>                   prompt_embeds;
+
+    // Scheduler-owned state (only touched by scheduler thread)
+    enum State { PENDING, PREFILLING, DECODING, DONE };
+    State   state        = PENDING;
+    int     prefill_done = 0;
+    int     gen_count    = 0;
+    int32_t last_tok     = 0;
+    clock_t_::time_point t_pre0;
+    clock_t_::time_point t_dec0;
+
+    // Shared output queue (protected by mtx)
+    std::mutex              mtx;
+    std::condition_variable cv;
+    std::deque<int32_t>     out_tokens;
+    bool                    started_decode = false;
+    bool                    done           = false;
+    bool                    hit_eos        = false;
+    int                     http_err_code  = 0;
+    std::string             err_msg;
+    int                     cached_toks    = 0;
+    int                     prompt_len     = 0;
+    double                  prefill_ms     = 0.0;
+    double                  decode_ms      = 0.0;
+    std::atomic<bool>       cancelled{false};
+};
+
 } // namespace
 
 int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
@@ -261,36 +310,338 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
     }
     struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wg;
 
-    std::mutex eng_mtx;
     std::unique_ptr<Engine> eng = make_engine();
-    clock_t_::time_point last_used = clock_t_::now();
-    std::atomic<bool> stop_idle{false};
+    const int max_slots = eng->n_slots();
+    std::atomic<bool> eng_loaded{true};
+    std::atomic<int>  active_count{0};
+    std::atomic<int>  queued_count{0};
+    std::atomic<bool> stop_sched{false};
 
-    auto ensure_engine = [&]() -> Engine& {
-        if (!eng) {
-            std::printf("[server] reloading engine on demand...\n");
-            eng = make_engine();
-        }
-        last_used = clock_t_::now();
-        return *eng;
-    };
+    std::mutex sched_mtx;
+    std::condition_variable sched_cv;
+    std::deque<std::shared_ptr<BatchJob>> pending_q;
 
-    std::thread idle_thread;
-    if (opts.idle_unload_min > 0.0) {
-        idle_thread = std::thread([&]() {
-            while (!stop_idle.load(std::memory_order_relaxed)) {
-                std::this_thread::sleep_for(std::chrono::seconds(5));
-                std::lock_guard<std::mutex> lk(eng_mtx);
-                if (eng && ms_since(last_used) >= opts.idle_unload_min * 60000.0) {
-                    std::printf("[server] idle %.1f min -> unloading engine to free VRAM/RAM\n", opts.idle_unload_min);
-                    eng.reset();
+    // Single dedicated Engine Scheduler Thread (owns Engine exclusively — zero CUDA races!)
+    std::thread sched_thread([&]() {
+        std::vector<std::shared_ptr<BatchJob>> slots((size_t)max_slots);
+        clock_t_::time_point last_used = clock_t_::now();
+        int step_counter = 0;
+
+        auto ensure_engine = [&]() -> Engine& {
+            if (!eng) {
+                std::printf("[server] reloading engine on demand...\n");
+                eng = make_engine();
+                eng_loaded.store(true, std::memory_order_relaxed);
+            }
+            last_used = clock_t_::now();
+            return *eng;
+        };
+
+        auto fail_job = [&](const std::shared_ptr<BatchJob>& job, int code, const std::string& msg) {
+            std::lock_guard<std::mutex> lk(job->mtx);
+            job->http_err_code = code;
+            job->err_msg = msg;
+            job->done = true;
+            job->cv.notify_all();
+        };
+
+        auto push_job_tok = [&](const std::shared_ptr<BatchJob>& job, int32_t tk) -> bool {
+            bool fin = false;
+            {
+                std::lock_guard<std::mutex> lk(job->mtx);
+                if (tk == tok.eos_id()) {
+                    job->hit_eos = true;
+                    job->done = true;
+                    job->decode_ms = ms_since(job->t_dec0);
+                    fin = true;
+                } else {
+                    job->out_tokens.push_back(tk);
+                    ++job->gen_count;
+                    if (job->gen_count >= job->max_tokens) {
+                        job->done = true;
+                        job->decode_ms = ms_since(job->t_dec0);
+                        fin = true;
+                    }
+                }
+                job->cv.notify_one();
+            }
+            return !fin;
+        };
+
+        while (!stop_sched.load(std::memory_order_relaxed)) {
+            // 1. Reap cancelled or completed slots
+            int n_active = 0;
+            for (int sl = 0; sl < max_slots; ++sl) {
+                if (!slots[sl]) continue;
+                if (slots[sl]->state == BatchJob::DONE || slots[sl]->cancelled.load(std::memory_order_relaxed)) {
+                    {
+                        std::lock_guard<std::mutex> lk(slots[sl]->mtx);
+                        if (!slots[sl]->done) {
+                            slots[sl]->done = true;
+                            if (slots[sl]->started_decode) slots[sl]->decode_ms = ms_since(slots[sl]->t_dec0);
+                        }
+                        slots[sl]->cv.notify_all();
+                    }
+                    if (eng) eng->reset_slot(sl);
+                    slots[sl].reset();
+                } else {
+                    ++n_active;
                 }
             }
-        });
-    }
+
+            // 2. Admit pending requests into free slots (prefer lowest slot so solo requests use slot 0 + MTP!)
+            {
+                std::unique_lock<std::mutex> lk(sched_mtx);
+                if (n_active == 0 && pending_q.empty()) {
+                    active_count.store(0, std::memory_order_relaxed);
+                    queued_count.store(0, std::memory_order_relaxed);
+                    sched_cv.wait_for(lk, std::chrono::seconds(1), [&]() {
+                        return !pending_q.empty() || stop_sched.load(std::memory_order_relaxed);
+                    });
+                    if (stop_sched.load(std::memory_order_relaxed)) break;
+                    if (pending_q.empty()) {
+                        lk.unlock();
+                        if (opts.idle_unload_min > 0.0 && eng &&
+                            ms_since(last_used) >= opts.idle_unload_min * 60000.0) {
+                            std::printf("[server] idle %.1f min -> unloading engine to free VRAM/RAM\n",
+                                        opts.idle_unload_min);
+                            eng.reset();
+                            eng_loaded.store(false, std::memory_order_relaxed);
+                        }
+                        continue;
+                    }
+                }
+                for (int sl = 0; sl < max_slots && !pending_q.empty(); ++sl) {
+                    if (slots[sl]) continue;
+                    while (!pending_q.empty()) {
+                        auto job = pending_q.front();
+                        pending_q.pop_front();
+                        if (job->cancelled.load(std::memory_order_relaxed)) continue;
+                        slots[sl] = job;
+                        ++n_active;
+                        break;
+                    }
+                }
+                active_count.store(n_active, std::memory_order_relaxed);
+                queued_count.store((int)pending_q.size(), std::memory_order_relaxed);
+            }
+
+            // 3. Initialize newly admitted (PENDING) slots
+            for (int sl = 0; sl < max_slots; ++sl) {
+                auto& job = slots[sl];
+                if (!job || job->state != BatchJob::PENDING) continue;
+                try {
+                    Engine& e = ensure_engine();
+                    job->t_pre0 = clock_t_::now();
+                    if (job->has_images) {
+                        const int dim = e.config().dim;
+                        const uint16_t* emb_table = e.weights().tok_embeddings();
+                        std::vector<EncodedImage> encoded_imgs;
+                        encoded_imgs.reserve(job->decoded_imgs.size());
+                        for (const auto& di : job->decoded_imgs) {
+                            encoded_imgs.push_back(opts.vision->encode_rgb(di.first, di.second));
+                        }
+                        for (const auto& p : job->pieces) {
+                            if (p.image_idx >= 0) {
+                                const auto& im = encoded_imgs[(size_t)p.image_idx];
+                                const int32_t tok_img   = e.config().vis_img_tok;
+                                const int32_t tok_break = e.config().vis_img_break_tok;
+                                const int32_t tok_end   = e.config().vis_img_end_tok;
+                                for (int r = 0; r < im.nrows; ++r) {
+                                    for (int c = 0; c < im.ncols; ++c) {
+                                        job->prompt_ids.push_back(tok_img);
+                                        const uint16_t* vptr = im.embd_bf16.data() + (size_t)(r * im.ncols + c) * dim;
+                                        job->prompt_embeds.insert(job->prompt_embeds.end(), vptr, vptr + dim);
+                                    }
+                                    int32_t sep = (r + 1 < im.nrows) ? tok_break : tok_end;
+                                    job->prompt_ids.push_back(sep);
+                                    const uint16_t* sptr = emb_table + (size_t)sep * dim;
+                                    job->prompt_embeds.insert(job->prompt_embeds.end(), sptr, sptr + dim);
+                                }
+                            } else {
+                                auto seg = tok.encode(p.text, false, p.special);
+                                for (int32_t id : seg) {
+                                    job->prompt_ids.push_back(id);
+                                    const uint16_t* ptr = emb_table + (size_t)id * dim;
+                                    job->prompt_embeds.insert(job->prompt_embeds.end(), ptr, ptr + dim);
+                                }
+                            }
+                        }
+                        job->pieces.clear();
+                        job->decoded_imgs.clear();
+                        job->decoded_imgs.shrink_to_fit();
+                    }
+
+                    if (job->prompt_ids.empty()) {
+                        fail_job(job, 400, "empty prompt");
+                        slots[sl].reset();
+                        continue;
+                    }
+                    const int ctx_avail = e.options().max_ctx - (int)job->prompt_ids.size() - 4;
+                    if (ctx_avail < 1) {
+                        fail_job(job, 400,
+                                 "prompt length (" + std::to_string(job->prompt_ids.size()) +
+                                 ") exceeds context window (" + std::to_string(e.options().max_ctx) + ")");
+                        slots[sl].reset();
+                        continue;
+                    }
+                    if (job->max_tokens > ctx_avail) job->max_tokens = ctx_avail;
+
+                    e.set_slot_sample_params(sl, job->sp);
+                    job->use_mtp = (opts.mtp_draft > 0 && e.has_mtp());
+                    int cached = 0;
+                    if (!job->has_images) {
+                        cached = e.restore_longest_prefix_slot(sl, job->prompt_ids, /*restore_mtp_kv=*/(sl == 0 && job->use_mtp));
+                    } else {
+                        e.reset_slot(sl);
+                    }
+                    job->prefill_done = cached;
+                    {
+                        std::lock_guard<std::mutex> lk(job->mtx);
+                        job->cached_toks = cached;
+                        job->prompt_len  = (int)job->prompt_ids.size();
+                    }
+                    job->state = BatchJob::PREFILLING;
+                } catch (const std::exception& ex) {
+                    fail_job(job, 500, ex.what());
+                    slots[sl].reset();
+                }
+            }
+
+            // 4. Count decoding vs prefilling slots
+            int n_dec = 0, pre_slot = -1;
+            for (int sl = 0; sl < max_slots; ++sl) {
+                if (!slots[sl]) continue;
+                if (slots[sl]->state == BatchJob::DECODING) ++n_dec;
+                else if (slots[sl]->state == BatchJob::PREFILLING && pre_slot < 0) pre_slot = sl;
+            }
+
+            // 5. Chunked prefill (full prompt when solo; 1024-tok interleaved chunk when other slots are decoding!)
+            if (pre_slot >= 0) {
+                auto& job = slots[pre_slot];
+                try {
+                    Engine& e = ensure_engine();
+                    const int total_len = (int)job->prompt_ids.size();
+                    const int rem = total_len - job->prefill_done;
+                    const int chunk = (n_dec > 0) ? std::min(rem, 1024) : rem;
+                    const bool is_last = (job->prefill_done + chunk >= total_len);
+                    const bool keep_mtp = job->use_mtp && (pre_slot == 0);
+                    int32_t next_tok = -1;
+                    if (!job->has_images) {
+                        next_tok = e.prefill_slot(pre_slot, job->prompt_ids.data() + job->prefill_done,
+                                                  chunk, keep_mtp, is_last);
+                    } else {
+                        const int dim = e.config().dim;
+                        next_tok = e.prefill_embeds_slot(pre_slot,
+                                                         job->prompt_embeds.data() + (size_t)job->prefill_done * dim,
+                                                         job->prompt_ids.data() + job->prefill_done,
+                                                         chunk, keep_mtp, is_last);
+                    }
+                    job->prefill_done += chunk;
+                    if (is_last) {
+                        if (!job->has_images && job->prompt_ids.size() >= 32) {
+                            e.save_prefix_slot(pre_slot, job->prompt_ids);
+                        }
+                        if (opts.cache_rebalance && n_dec == 0) {
+                            e.rebalance_expert_cache(24, 0.5f);
+                        }
+                        job->prompt_embeds.clear();
+                        job->prompt_embeds.shrink_to_fit();
+                        job->t_dec0 = clock_t_::now();
+                        {
+                            std::lock_guard<std::mutex> lk(job->mtx);
+                            job->prefill_ms = ms_since(job->t_pre0);
+                            job->started_decode = true;
+                        }
+                        job->last_tok = next_tok;
+                        if (push_job_tok(job, next_tok)) {
+                            job->state = BatchJob::DECODING;
+                        } else {
+                            job->state = BatchJob::DONE;
+                        }
+                    }
+                } catch (const std::exception& ex) {
+                    fail_job(job, 500, ex.what());
+                    slots[pre_slot].reset();
+                }
+            }
+
+            // 6. Decode step across all DECODING slots in ONE batched pass (or solo MTP K=1 on slot 0!)
+            int dec_slots[kMaxBatchT];
+            int32_t dec_toks[kMaxBatchT];
+            int B = 0;
+            for (int sl = 0; sl < max_slots; ++sl) {
+                if (slots[sl] && slots[sl]->state == BatchJob::DECODING &&
+                    !slots[sl]->cancelled.load(std::memory_order_relaxed)) {
+                    dec_slots[B] = sl;
+                    dec_toks[B]  = slots[sl]->last_tok;
+                    ++B;
+                }
+            }
+
+            if (B > 0) {
+                try {
+                    Engine& e = ensure_engine();
+                    if (B == 1 && dec_slots[0] == 0 && slots[0]->use_mtp && e.slot_mtp_valid(0)) {
+                        std::vector<int32_t> emitted;
+                        int acc = 0;
+                        e.spec_round(dec_toks[0], opts.mtp_draft, emitted, acc);
+                        for (int32_t tk : emitted) {
+                            slots[0]->last_tok = tk;
+                            if (!push_job_tok(slots[0], tk)) {
+                                slots[0]->state = BatchJob::DONE;
+                                break;
+                            }
+                            if (slots[0]->cancelled.load(std::memory_order_relaxed)) {
+                                slots[0]->state = BatchJob::DONE;
+                                break;
+                            }
+                        }
+                    } else {
+                        int32_t picks[kMaxBatchT];
+                        e.step_batch(dec_slots, dec_toks, B, picks);
+                        for (int b = 0; b < B; ++b) {
+                            int sl = dec_slots[b];
+                            slots[sl]->last_tok = picks[b];
+                            if (!push_job_tok(slots[sl], picks[b])) {
+                                slots[sl]->state = BatchJob::DONE;
+                            }
+                        }
+                    }
+                    ++step_counter;
+                    if (opts.cache_rebalance && (step_counter % 64 == 0)) {
+                        e.rebalance_expert_cache(4, 1.5f);
+                    }
+                } catch (const std::exception& ex) {
+                    for (int b = 0; b < B; ++b) {
+                        int sl = dec_slots[b];
+                        fail_job(slots[sl], 500, ex.what());
+                        slots[sl].reset();
+                    }
+                }
+            }
+        }
+    });
+    struct SchedGuard {
+        std::atomic<bool>& stop;
+        std::condition_variable& cv;
+        std::thread& th;
+        ~SchedGuard() {
+            stop.store(true);
+            cv.notify_all();
+            if (th.joinable()) th.join();
+        }
+    } sched_guard{stop_sched, sched_cv, sched_thread};
 
     SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listen_sock == INVALID_SOCKET) throw std::runtime_error("socket() failed");
+    if (listen_sock == INVALID_SOCKET) {
+        throw std::runtime_error("socket() failed");
+    }
+    struct ListenGuard {
+        SOCKET s;
+        ~ListenGuard() { if (s != INVALID_SOCKET) ::closesocket(s); }
+    } listen_guard{listen_sock};
+
     int yes = 1;
     ::setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 
@@ -300,25 +651,21 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
     if (opts.host == "0.0.0.0" || opts.host.empty()) {
         addr.sin_addr.s_addr = INADDR_ANY;
     } else if (::inet_pton(AF_INET, opts.host.c_str(), &addr.sin_addr) != 1) {
-        ::closesocket(listen_sock);
         throw std::runtime_error("invalid bind host: " + opts.host);
     }
     if (::bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::closesocket(listen_sock);
         throw std::runtime_error(strfmt("bind(%s:%d) failed", opts.host.c_str(), opts.port));
     }
-    if (::listen(listen_sock, 16) != 0) {
-        ::closesocket(listen_sock);
+    if (::listen(listen_sock, 32) != 0) {
         throw std::runtime_error("listen() failed");
     }
 
-    std::printf("[server] listening on http://%s:%d (model=%s, mtp_draft=%d, vision=%s)\n",
-                opts.host.c_str(), opts.port, opts.model_alias.c_str(), opts.mtp_draft,
+    std::printf("[server] listening on http://%s:%d (model=%s, slots=%d, mtp_draft=%d, vision=%s)\n",
+                opts.host.c_str(), opts.port, opts.model_alias.c_str(), max_slots, opts.mtp_draft,
                 opts.vision ? "enabled" : "off");
+    std::fflush(stdout);
 
-    for (;;) {
-        SOCKET client = ::accept(listen_sock, nullptr, nullptr);
-        if (client == INVALID_SOCKET) continue;
+    auto handle_client = [&](SOCKET client) {
         struct SockGuard { SOCKET s; ~SockGuard() { if (s != INVALID_SOCKET) ::closesocket(s); } } sg{client};
 
         HttpRequest req;
@@ -326,24 +673,27 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
         int rc = read_http_request(client, req, rerr);
         if (rc != 0) {
             send_error(client, rc, "Bad Request", rerr);
-            continue;
+            return;
         }
         if (req.method == "OPTIONS") {
             send_all(client, std::string("HTTP/1.1 204 No Content\r\n") + kCors + "Content-Length: 0\r\nConnection: close\r\n\r\n");
-            continue;
+            return;
         }
         if (req.path == "/health" && req.method == "GET") {
             Json h = Json::object();
             h.set("status", "ok");
             h.set("model", opts.model_alias);
-            h.set("loaded", eng != nullptr);
+            h.set("loaded", eng_loaded.load(std::memory_order_relaxed));
             h.set("vision", opts.vision != nullptr);
+            h.set("slots", (int64_t)max_slots);
+            h.set("active_slots", (int64_t)active_count.load(std::memory_order_relaxed));
+            h.set("queued", (int64_t)queued_count.load(std::memory_order_relaxed));
             send_json(client, 200, "OK", h);
-            continue;
+            return;
         }
         if (!check_auth(req, opts.api_key)) {
             send_error(client, 401, "Unauthorized", "invalid or missing bearer token", "authentication_error");
-            continue;
+            return;
         }
         if (req.path == "/v1/models" && req.method == "GET") {
             Json m = Json::object();
@@ -357,25 +707,25 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             root.set("object", "list");
             root.set("data", std::move(arr));
             send_json(client, 200, "OK", root);
-            continue;
+            return;
         }
 
         if (req.method != "POST") {
             send_error(client, 405, "Method Not Allowed", "expected POST");
-            continue;
+            return;
         }
 
         Json body;
         std::string perr;
         if (!Json::parse(req.body, body, &perr) || !body.is_object()) {
             send_error(client, 400, "Bad Request", "invalid JSON body: " + perr);
-            continue;
+            return;
         }
 
         try {
             if (req.path == "/tokenize") {
                 const Json* content = body.find("content");
-                if (!content || !content->is_string()) { send_error(client, 400, "Bad Request", "missing content"); continue; }
+                if (!content || !content->is_string()) { send_error(client, 400, "Bad Request", "missing content"); return; }
                 bool add_bos = body.find("add_special") ? body.find("add_special")->as_bool(false) : false;
                 auto ids = tok.encode(content->sval, add_bos, true);
                 Json arr = Json::array();
@@ -383,21 +733,21 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 Json resp = Json::object();
                 resp.set("tokens", std::move(arr));
                 send_json(client, 200, "OK", resp);
-                continue;
+                return;
             }
             if (req.path == "/detokenize") {
                 const Json* tokens = body.find("tokens");
-                if (!tokens || !tokens->is_array()) { send_error(client, 400, "Bad Request", "missing tokens array"); continue; }
+                if (!tokens || !tokens->is_array()) { send_error(client, 400, "Bad Request", "missing tokens array"); return; }
                 std::vector<int32_t> ids;
                 for (const auto& t : tokens->arr) ids.push_back((int32_t)t.as_int(0));
                 Json resp = Json::object();
                 resp.set("content", tok.decode(ids, false));
                 send_json(client, 200, "OK", resp);
-                continue;
+                return;
             }
             if (req.path == "/apply-template") {
                 const Json* msgs = body.find("messages");
-                if (!msgs) { send_error(client, 400, "Bad Request", "missing messages"); continue; }
+                if (!msgs) { send_error(client, 400, "Bad Request", "missing messages"); return; }
                 const Json* tools = body.find("tools");
                 ChatOptions copts = chat_options_from_request(body, opts.default_effort);
                 std::vector<std::string> img_urls;
@@ -405,135 +755,93 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 Json resp = Json::object();
                 resp.set("prompt", flatten_prompt(pieces));
                 send_json(client, 200, "OK", resp);
-                continue;
+                return;
             }
 
             if (req.path != "/v1/chat/completions" && req.path != "/v1/completions") {
                 send_error(client, 404, "Not Found", "unknown endpoint: " + req.path);
-                continue;
+                return;
             }
 
-            const bool is_chat = (req.path == "/v1/chat/completions");
-            const bool stream  = body.find("stream") ? body.find("stream")->as_bool(false) : false;
-            bool include_usage = false;
+            auto job = std::make_shared<BatchJob>();
+            job->path    = req.path;
+            job->is_chat = (req.path == "/v1/chat/completions");
+            job->stream  = body.find("stream") ? body.find("stream")->as_bool(false) : false;
             if (const Json* so = body.find("stream_options"); so && so->is_object()) {
-                if (const Json* iu = so->find("include_usage")) include_usage = iu->as_bool(false);
+                if (const Json* iu = so->find("include_usage")) job->include_usage = iu->as_bool(false);
             }
+            job->max_tokens = 32768;
+            if (const Json* mt = body.find("max_completion_tokens"); mt && mt->is_number()) job->max_tokens = (int)mt->as_int(job->max_tokens);
+            else if (const Json* mt = body.find("max_tokens"); mt && mt->is_number()) job->max_tokens = (int)mt->as_int(job->max_tokens);
+            if (job->max_tokens < 1) job->max_tokens = 1;
 
-            int max_tokens = 32768;
-            if (const Json* mt = body.find("max_completion_tokens"); mt && mt->is_number()) max_tokens = (int)mt->as_int(max_tokens);
-            else if (const Json* mt = body.find("max_tokens"); mt && mt->is_number()) max_tokens = (int)mt->as_int(max_tokens);
-            if (max_tokens < 1) max_tokens = 1;
+            job->sp    = parse_sampling(body, opts.default_sampling);
+            job->stops = parse_stops(body);
+            const Json* tools = job->is_chat ? body.find("tools") : nullptr;
+            job->has_tools = (tools && tools->is_array() && !tools->arr.empty());
+            job->req_id    = random_id(job->is_chat ? "chatcmpl" : "cmpl");
+            job->created   = (int64_t)std::time(nullptr);
 
-            SampleParams sp = parse_sampling(body, opts.default_sampling);
-            std::vector<std::string> stops = parse_stops(body);
-            const Json* tools = is_chat ? body.find("tools") : nullptr;
-            const bool has_tools = (tools && tools->is_array() && !tools->arr.empty());
-
-            // 1. Build prompt tokens (and optional multimodal BF16 embeddings if images present)
-            std::vector<int32_t> prompt_ids;
-            std::vector<uint16_t> prompt_embeds;
-            bool has_images = false;
-
-            std::lock_guard<std::mutex> lk(eng_mtx);
-            Engine& e = ensure_engine();
-            const int dim = e.config().dim;
-            const uint16_t* emb_table = e.weights().tok_embeddings();
-
-            if (is_chat) {
+            if (job->is_chat) {
                 const Json* msgs = body.find("messages");
-                if (!msgs) { send_error(client, 400, "Bad Request", "missing messages"); continue; }
+                if (!msgs) { send_error(client, 400, "Bad Request", "missing messages"); return; }
                 ChatOptions copts = chat_options_from_request(body, opts.default_effort);
                 std::vector<std::string> img_urls;
                 auto pieces = render_chat(*msgs, tools, copts, img_urls);
-
-                std::vector<EncodedImage> encoded_imgs;
                 if (!img_urls.empty()) {
                     if (!opts.vision) {
                         send_error(client, 400, "Bad Request", "server started without --vision; cannot process image_url");
-                        continue;
+                        return;
                     }
-                    has_images = true;
+                    // Fetch & decode image bytes on this HTTP thread so slow URLs never stall active decoding slots!
+                    job->decoded_imgs.reserve(img_urls.size());
                     for (const auto& u : img_urls) {
-                        encoded_imgs.push_back(opts.vision->encode_url(u, false));
+                        auto bytes = fetch_image_url(u, false);
+                        uint64_t h = hash_bytes64(bytes);
+                        job->decoded_imgs.emplace_back(decode_image_bytes(bytes), h);
                     }
-                }
-
-                for (const auto& p : pieces) {
-                    if (p.image_idx >= 0) {
-                        const auto& im = encoded_imgs[(size_t)p.image_idx];
-                        const int32_t tok_img   = e.config().vis_img_tok;
-                        const int32_t tok_break = e.config().vis_img_break_tok;
-                        const int32_t tok_end   = e.config().vis_img_end_tok;
-                        for (int r = 0; r < im.nrows; ++r) {
-                            for (int c = 0; c < im.ncols; ++c) {
-                                prompt_ids.push_back(tok_img);
-                                const uint16_t* vptr = im.embd_bf16.data() + (size_t)(r * im.ncols + c) * dim;
-                                prompt_embeds.insert(prompt_embeds.end(), vptr, vptr + dim);
-                            }
-                            int32_t sep = (r + 1 < im.nrows) ? tok_break : tok_end;
-                            prompt_ids.push_back(sep);
-                            const uint16_t* sptr = emb_table + (size_t)sep * dim;
-                            prompt_embeds.insert(prompt_embeds.end(), sptr, sptr + dim);
-                        }
-                    } else {
+                    job->has_images = true;
+                    job->pieces     = std::move(pieces);
+                } else {
+                    for (const auto& p : pieces) {
                         auto seg = tok.encode(p.text, false, p.special);
-                        for (int32_t id : seg) {
-                            prompt_ids.push_back(id);
-                            if (has_images) {
-                                const uint16_t* ptr = emb_table + (size_t)id * dim;
-                                prompt_embeds.insert(prompt_embeds.end(), ptr, ptr + dim);
-                            }
-                        }
+                        job->prompt_ids.insert(job->prompt_ids.end(), seg.begin(), seg.end());
                     }
+                    if (job->prompt_ids.empty()) { send_error(client, 400, "Bad Request", "empty prompt"); return; }
                 }
             } else {
                 const Json* pr = body.find("prompt");
-                if (!pr || !pr->is_string()) { send_error(client, 400, "Bad Request", "missing prompt"); continue; }
-                prompt_ids = tok.encode(pr->sval, true, true);
+                if (!pr || !pr->is_string()) { send_error(client, 400, "Bad Request", "missing prompt"); return; }
+                job->prompt_ids = tok.encode(pr->sval, true, true);
+                if (job->prompt_ids.empty()) { send_error(client, 400, "Bad Request", "empty prompt"); return; }
             }
 
-            if (prompt_ids.empty()) { send_error(client, 400, "Bad Request", "empty prompt"); continue; }
-            const int ctx_avail = e.options().max_ctx - (int)prompt_ids.size() - 4;
-            if (ctx_avail < 1) {
-                send_error(client, 400, "Bad Request",
-                           "prompt length (" + std::to_string(prompt_ids.size()) +
-                           ") exceeds context window (" + std::to_string(e.options().max_ctx) + ")");
-                continue;
+            // Enqueue into continuous-batching scheduler
+            {
+                std::lock_guard<std::mutex> lk(sched_mtx);
+                pending_q.push_back(job);
+                queued_count.store((int)pending_q.size(), std::memory_order_relaxed);
             }
-            if (max_tokens > ctx_avail) max_tokens = ctx_avail;
+            sched_cv.notify_one();
 
-            // 2. Prefill with hybrid KV+GDP prefix cache (text-only prompts)
-            e.set_sample_params(sp);
-            const bool use_mtp = (opts.mtp_draft > 0 && e.has_mtp());
-            int cached_toks = 0;
-            auto t_pre0 = clock_t_::now();
-            int32_t next_tok = 0;
-            if (!has_images) {
-                cached_toks = e.restore_longest_prefix(prompt_ids);
-                next_tok = e.prefill(prompt_ids.data() + cached_toks,
-                                     (int)prompt_ids.size() - cached_toks, use_mtp, true);
-                if (prompt_ids.size() >= 32) {
-                    e.save_prefix(prompt_ids);
+            // Wait until either prefill finishes (first token / decode started) or admission fails
+            {
+                std::unique_lock<std::mutex> lk(job->mtx);
+                job->cv.wait(lk, [&]() { return job->started_decode || job->done; });
+                if (job->http_err_code != 0) {
+                    send_error(client, job->http_err_code,
+                               job->http_err_code == 400 ? "Bad Request" : "Internal Server Error",
+                               job->err_msg,
+                               job->http_err_code == 400 ? "invalid_request_error" : "server_error");
+                    return;
                 }
-            } else {
-                e.reset();
-                next_tok = e.prefill_embeds(prompt_embeds.data(), prompt_ids.data(),
-                                            (int)prompt_ids.size(), use_mtp, true);
             }
-            if (opts.cache_rebalance) {
-                e.rebalance_expert_cache(24, 0.5f);
-            }
-            const double prefill_ms = ms_since(t_pre0);
 
-            // 3. Decode loop (SSE streaming or buffered)
-            const std::string req_id = random_id(is_chat ? "chatcmpl" : "cmpl");
-            const int64_t created = (int64_t)std::time(nullptr);
-            StreamParser parser(has_tools, stops);
+            StreamParser parser(job->has_tools, job->stops);
             EventStream sse(client);
-            if (stream) {
+            if (job->stream) {
                 sse.start();
-                if (is_chat) {
+                if (job->is_chat) {
                     Json delta = Json::object();
                     delta.set("role", "assistant");
                     Json ch = Json::object();
@@ -543,9 +851,9 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     Json choices = Json::array();
                     choices.push(std::move(ch));
                     Json chunk = Json::object();
-                    chunk.set("id", req_id);
+                    chunk.set("id", job->req_id);
                     chunk.set("object", "chat.completion.chunk");
-                    chunk.set("created", created);
+                    chunk.set("created", job->created);
                     chunk.set("model", opts.model_alias);
                     chunk.set("choices", std::move(choices));
                     sse.send(chunk);
@@ -555,17 +863,15 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             std::string acc_reasoning, acc_content;
             std::vector<ToolCall> acc_tools;
             int comp_toks = 0;
-            int next_rb = 48;
             bool hit_stop = false;
             bool hit_eos  = false;
-            auto t_dec0 = clock_t_::now();
 
             auto emit_delta = [&](const StreamParser::Delta& d) {
                 acc_reasoning += d.reasoning;
                 acc_content   += d.content;
                 for (const auto& tc : d.tool_calls) acc_tools.push_back(tc);
-                if (!stream) return;
-                if (is_chat) {
+                if (!job->stream) return;
+                if (job->is_chat) {
                     if (d.reasoning.empty() && d.content.empty() && d.tool_calls.empty()) return;
                     Json delta = Json::object();
                     if (!d.reasoning.empty()) delta.set("reasoning_content", d.reasoning);
@@ -585,9 +891,9 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     Json choices = Json::array();
                     choices.push(std::move(ch));
                     Json chunk = Json::object();
-                    chunk.set("id", req_id);
+                    chunk.set("id", job->req_id);
                     chunk.set("object", "chat.completion.chunk");
-                    chunk.set("created", created);
+                    chunk.set("created", job->created);
                     chunk.set("model", opts.model_alias);
                     chunk.set("choices", std::move(choices));
                     sse.send(chunk);
@@ -601,87 +907,104 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     Json choices = Json::array();
                     choices.push(std::move(ch));
                     Json chunk = Json::object();
-                    chunk.set("id", req_id);
+                    chunk.set("id", job->req_id);
                     chunk.set("object", "text_completion");
-                    chunk.set("created", created);
+                    chunk.set("created", job->created);
                     chunk.set("model", opts.model_alias);
                     chunk.set("choices", std::move(choices));
                     sse.send(chunk);
                 }
             };
 
-            auto push_token = [&](int32_t tk) -> bool {
-                if (tk == tok.eos_id()) { hit_eos = true; return false; }
-                ++comp_toks;
-                StreamParser::Delta d;
-                if (parser.feed(tok.decode_token(tk), d)) hit_stop = true;
-                emit_delta(d);
-                return !hit_stop && comp_toks < max_tokens && (!stream || sse.alive());
-            };
-
-            if (push_token(next_tok)) {
-                if (!use_mtp) {
-                    while (comp_toks < max_tokens && !hit_eos && !hit_stop && (!stream || sse.alive())) {
-                        next_tok = e.step(next_tok, true);
-                        if (!push_token(next_tok)) break;
-                        if (opts.cache_rebalance && comp_toks >= next_rb) {
-                            e.rebalance_expert_cache(4, 1.5f);
-                            next_rb += 128;
-                        }
-                    }
-                } else {
-                    std::vector<int32_t> emitted;
-                    while (comp_toks < max_tokens && !hit_eos && !hit_stop && (!stream || sse.alive())) {
-                        int acc = 0;
-                        e.spec_round(next_tok, opts.mtp_draft, emitted, acc);
-                        for (int32_t tk : emitted) {
-                            next_tok = tk;
-                            if (!push_token(tk)) break;
-                        }
-                        if (opts.cache_rebalance && comp_toks >= next_rb) {
-                            e.rebalance_expert_cache(4, 1.5f);
-                            next_rb += 128;
-                        }
+            // Drain tokens produced by the continuous-batching scheduler in real time
+            for (;;) {
+                std::deque<int32_t> batch;
+                bool is_done = false;
+                {
+                    std::unique_lock<std::mutex> lk(job->mtx);
+                    job->cv.wait(lk, [&]() { return !job->out_tokens.empty() || job->done; });
+                    batch.swap(job->out_tokens);
+                    is_done = job->done;
+                    hit_eos = job->hit_eos;
+                }
+                for (int32_t tk : batch) {
+                    ++comp_toks;
+                    StreamParser::Delta d;
+                    if (parser.feed(tok.decode_token(tk), d)) hit_stop = true;
+                    emit_delta(d);
+                    if (hit_stop || comp_toks >= job->max_tokens || (job->stream && !sse.alive())) {
+                        job->cancelled.store(true, std::memory_order_relaxed);
+                        is_done = true;
+                        break;
                     }
                 }
+                if (is_done) break;
             }
             {
                 StreamParser::Delta d;
                 parser.finish(d);
                 emit_delta(d);
             }
-            const double decode_ms = ms_since(t_dec0);
-            last_used = clock_t_::now();
+
+            int prompt_len = 0, cached_toks = 0, final_err_code = 0;
+            std::string final_err_msg;
+            double prefill_ms = 0.0, decode_ms = 0.0;
+            {
+                std::lock_guard<std::mutex> lk(job->mtx);
+                prompt_len     = job->prompt_len;
+                cached_toks    = job->cached_toks;
+                prefill_ms     = job->prefill_ms;
+                decode_ms      = (job->decode_ms > 0.0) ? job->decode_ms : ms_since(job->t_dec0);
+                hit_eos        = hit_eos || job->hit_eos;
+                final_err_code = job->http_err_code;
+                final_err_msg  = job->err_msg;
+            }
+
+            if (final_err_code != 0) {
+                std::fprintf(stderr, "[server] decode error (%d) on %s: %s\n",
+                             final_err_code, job->path.c_str(), final_err_msg.c_str());
+                if (job->stream) {
+                    Json err_obj = Json::object();
+                    err_obj.set("message", final_err_msg);
+                    err_obj.set("type", "server_error");
+                    Json ev = Json::object();
+                    ev.set("error", std::move(err_obj));
+                    sse.send(ev);
+                } else {
+                    send_error(client, final_err_code, "Internal Server Error", final_err_msg, "server_error");
+                }
+                return;
+            }
 
             const char* finish_reason = !acc_tools.empty() ? "tool_calls"
                                       : (hit_eos || hit_stop) ? "stop"
                                       : "length";
 
-            std::printf("[server] %s prompt=%zu(cached=%d) gen=%d | pre=%.0fms dec=%.0fms (%.1f tok/s) finish=%s\n",
-                        req.path.c_str(), prompt_ids.size(), cached_toks, comp_toks,
+            std::printf("[server] %s prompt=%d(cached=%d) gen=%d | pre=%.0fms dec=%.0fms (%.1f tok/s) finish=%s\n",
+                        job->path.c_str(), prompt_len, cached_toks, comp_toks,
                         prefill_ms, decode_ms,
                         decode_ms > 0 ? comp_toks * 1000.0 / decode_ms : 0.0,
                         finish_reason);
             std::fflush(stdout);
 
-            if (stream) {
+            if (job->stream) {
                 Json ch = Json::object();
                 ch.set("index", 0);
-                if (is_chat) ch.set("delta", Json::object());
-                else         ch.set("text", "");
+                if (job->is_chat) ch.set("delta", Json::object());
+                else              ch.set("text", "");
                 ch.set("finish_reason", finish_reason);
                 Json choices = Json::array();
                 choices.push(std::move(ch));
                 Json chunk = Json::object();
-                chunk.set("id", req_id);
-                chunk.set("object", is_chat ? "chat.completion.chunk" : "text_completion");
-                chunk.set("created", created);
+                chunk.set("id", job->req_id);
+                chunk.set("object", job->is_chat ? "chat.completion.chunk" : "text_completion");
+                chunk.set("created", job->created);
                 chunk.set("model", opts.model_alias);
                 chunk.set("choices", std::move(choices));
-                if (include_usage) chunk.set("usage", usage_json((int)prompt_ids.size(), comp_toks, prefill_ms, decode_ms, cached_toks));
+                if (job->include_usage) chunk.set("usage", usage_json(prompt_len, comp_toks, prefill_ms, decode_ms, cached_toks));
                 sse.send(chunk);
                 sse.end();
-            } else if (is_chat) {
+            } else if (job->is_chat) {
                 Json msg = Json::object();
                 msg.set("role", "assistant");
                 msg.set("content", acc_content);
@@ -698,12 +1021,12 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 Json choices = Json::array();
                 choices.push(std::move(ch));
                 Json resp = Json::object();
-                resp.set("id", req_id);
+                resp.set("id", job->req_id);
                 resp.set("object", "chat.completion");
-                resp.set("created", created);
+                resp.set("created", job->created);
                 resp.set("model", opts.model_alias);
                 resp.set("choices", std::move(choices));
-                resp.set("usage", usage_json((int)prompt_ids.size(), comp_toks, prefill_ms, decode_ms, cached_toks));
+                resp.set("usage", usage_json(prompt_len, comp_toks, prefill_ms, decode_ms, cached_toks));
                 send_json(client, 200, "OK", resp);
             } else {
                 Json ch = Json::object();
@@ -713,22 +1036,31 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 Json choices = Json::array();
                 choices.push(std::move(ch));
                 Json resp = Json::object();
-                resp.set("id", req_id);
+                resp.set("id", job->req_id);
                 resp.set("object", "text_completion");
-                resp.set("created", created);
+                resp.set("created", job->created);
                 resp.set("model", opts.model_alias);
                 resp.set("choices", std::move(choices));
-                resp.set("usage", usage_json((int)prompt_ids.size(), comp_toks, prefill_ms, decode_ms, cached_toks));
+                resp.set("usage", usage_json(prompt_len, comp_toks, prefill_ms, decode_ms, cached_toks));
                 send_json(client, 200, "OK", resp);
             }
         } catch (const std::exception& ex) {
             send_error(client, 500, "Internal Server Error", ex.what(), "server_error");
         }
+    };
+
+    for (;;) {
+        SOCKET client = ::accept(listen_sock, nullptr, nullptr);
+        if (client == INVALID_SOCKET) continue;
+        try {
+            std::thread(handle_client, client).detach();
+        } catch (const std::exception& ex) {
+            send_error(client, 503, "Service Unavailable",
+                       std::string("failed to spawn worker thread: ") + ex.what(), "server_error");
+            ::closesocket(client);
+        }
     }
 
-    stop_idle.store(true);
-    if (idle_thread.joinable()) idle_thread.join();
-    ::closesocket(listen_sock);
     return 0;
 }
 

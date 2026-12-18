@@ -12,6 +12,7 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 | `serve-nano-bf16.bat` | `--dense bf16` + MTP `K=1` + Vision | 64K (~700 MiB KV) | `4850` | 100% lossless BF16 dense weights + lossless MXFP4 experts |
 | `serve-nano-256k.bat` | `--dense q8` + MTP `K=1` + Vision | 256K (~2.8 GiB FP16 KV) | `4850` | Long-context FP16 KV mode (`11.0 MiB / 1K toks`) |
 | `serve-nano-512k.bat` | `--dense q8 --kv q8` + MTP `K=1` + Vision | 512K (~3.5 GiB Q8_0 KV) | `4850` | Mega-context mode (`6.87 MiB / 1K toks`, **`1,826 tok/s`** @ 512K; `--ctx 1048576` also fits full 1M in `7.03 GiB` KV!) |
+| `serve-nano-4x256k.bat` | `--slots 4 --dense q8 --kv q8` + Vision | **4 × 256K** (`6.45 GiB` KV) | `4850` | Multi-agent continuous batching (`104/116/292` split, `~133 tok/s` peak aggregate @ B=4, `70.6 tok/s` solo MTP) |
 
 *(Pass the model directory as an argument, e.g. `serve-nano.bat path\to\NemoChonk-Nano-95B-A7B-Preview`, or set `MISTRAL5_MODEL_DIR`.)*
 
@@ -50,7 +51,8 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 | `--mtp-draft <0..3>` | `1` (serve) / `0` (CLI) | Native MTP speculative draft steps (`1` is fastest on 3-way CPU-offloaded MoE) |
 | `--draft-vocab <N>` | `0` (full 262k) | Truncate MTP draft LM head rows (`65536` cuts `mtp_step` from 1.52 ms to 0.63 ms) |
 | `--vision` | off | Load Pixtral 30-layer ViT + 2×2 PatchMerger into host RAM (~3.11 GiB RAM, **0 VRAM idle**) |
-| `--ctx <N>` | `8192` | Max context length (up to `1048576`; `11.0 MiB` FP16 / `6.87 MiB` Q8_0 KV per 1K tokens across 8 SDSA + 1 MTP MQA layers) |
+| `--ctx <N>` | `8192` | Max context length per slot (up to `1048576`; `11.0 MiB` FP16 / `6.87 MiB` Q8_0 KV per 1K tokens) |
+| `--slots <1..8>` | `1` | Concurrent continuous-batching slots (each slot has independent KV, GDP state, and `SampleParams`; solo `B=1` on slot 0 auto-uses MTP `--mtp-draft`, `B≥2` uses CUDA-Graphed `step_batch` + 1024-tok interleaved chunked prefill) |
 | `--no-gpu1` / `--threads <N>` | off / `16` | Disable secondary GPU (`GPU 1`) or set AVX-512 CPU MoE worker thread count |
 | `--no-graph` | off | Disable CUDA Graphs |
 | `--no-cache-rebalance` | off | Disable dynamic hot-expert VRAM cache promotion |
@@ -67,7 +69,7 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 
 | Method & Path | Description |
 |---|---|
-| `GET /health` | Returns `{"status":"ok","model":"...","loaded":true,"vision":true}` |
+| `GET /health` | Returns `{"status":"ok","model":"...","loaded":true,"vision":true,"slots":N,"active_slots":A,"queued":Q}` |
 | `GET /v1/models` | OpenAI model listing |
 | `POST /v1/chat/completions` | Chat completions with SSE streaming, `reasoning_content`, tool calls, multimodal `image_url`, and automatic hybrid KV+GDP prefix caching |
 | `POST /v1/completions` | Raw text completions (streaming and non-streaming) |

@@ -17,6 +17,8 @@ Measured on **RTX 4090 (24 GB, sm_89) + RTX 3060 (12 GB, sm_86) + Ryzen 9 7950X3
 | **Prefill @ 100K context** | **`1,893 tok/s`** (`54.1 s`) |
 | **Prefill @ 512K context (`--kv q8`)** | **`1,826 tok/s`** (`280.3 s`, `3.52 GiB` KV VRAM) |
 | **1M context window (`--ctx 1048576 --kv q8`)** | **Fits on 1× 4090 + 1× 3060** (`7.03 GiB` KV VRAM, `1,635 tok/s` prefill) |
+| **4 × 64K parallel agents (`--slots 4 --kv q8`)** | **`~151 tok/s` peak aggregate** (`33–38 tok/s` × 4, `132 tok/s` wave avg, `80 tok/s` solo MTP) |
+| **4 × 256K parallel agents (`--slots 4 --ctx 262144 --kv q8`)** | **`6.45 GiB` KV VRAM** (`1.39 GiB` free), **`~133 tok/s` peak aggregate** (`30–33 tok/s` × 4, `71 tok/s` solo MTP) |
 | **Hybrid KV + GDP prefix-cache restore** | **`2.4 – 9.4 ms`** (1.5K–12K), **`62 ms`** (100K), **`208 ms`** (512K) |
 | **Pixtral 30-layer Vision (`--vision`)** | **`832 ms`** encode, **`0 GiB` permanent VRAM** (streamed on demand) |
 | **Parity vs FP32 reference (`mini_ckpt`)** | **`cos = 1.0000000`** (`--kv fp16`), **`cos = 0.9999970`** (`--kv q8`) |
@@ -87,6 +89,7 @@ Or use one of the ready-made Windows launchers:
 - `serve-nano-bf16.bat <model_dir>` — 64K lossless BF16 dense + MXFP4 experts
 - `serve-nano-256k.bat <model_dir>` — 256K FP16 KV
 - `serve-nano-512k.bat <model_dir>` — 512K Q8_0 KV (`3.52 GiB` KV VRAM)
+- `serve-nano-4x256k.bat <model_dir>` — **4 × 256K continuous-batching agents** (`6.45 GiB` Q8_0 KV, Vision enabled)
 
 ### 3. Query via OpenAI API
 ```bash
