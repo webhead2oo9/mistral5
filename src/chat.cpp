@@ -237,30 +237,50 @@ StreamParser::StreamParser(bool has_tools, std::vector<std::string> stops)
 
 void StreamParser::flush_utf8(std::string& pending, std::string& dst, bool eof) {
     if (pending.empty()) return;
-    if (eof) {
-        dst += pending;
-        pending.clear();
-        return;
-    }
     size_t n = complete_utf8_prefix(pending);
     if (n > 0) {
         dst.append(pending, 0, n);
         pending.erase(0, n);
     }
+    if (eof && !pending.empty()) {
+        // Replace any truncated/invalid trailing UTF-8 bytes with U+FFFD so JSON/SSE stays valid UTF-8 (RFC 8259)
+        dst.append("\xEF\xBF\xBD");
+        pending.clear();
+    }
 }
 
 void StreamParser::emit_tool_calls_from_buf(Delta& d) {
-    // Parse one or more "[TOOL_CALLS]<name>[ARGS]<json>" sequences inside tool_buf_
+    // Parse one or more "[TOOL_CALLS]<name>[ARGS]<json>" sequences inside tool_buf_,
+    // skipping "[TOOL_CALLS]" markers that appear inside JSON string literals and rejecting truncated JSON!
     const std::string kTC = "[TOOL_CALLS]";
     const std::string kAR = "[ARGS]";
+    auto find_outside_strings = [&](const std::string& s, const std::string& pat, size_t from) -> size_t {
+        bool in_str = false;
+        bool esc = false;
+        for (size_t i = from; i < s.size(); ++i) {
+            char ch = s[i];
+            if (in_str) {
+                if (esc) { esc = false; }
+                else if (ch == '\\') { esc = true; }
+                else if (ch == '"') { in_str = false; }
+            } else {
+                if (ch == '"') { in_str = true; }
+                else if (s.compare(i, pat.size(), pat) == 0) { return i; }
+            }
+        }
+        return std::string::npos;
+    };
+
     size_t pos = 0;
     while (pos < tool_buf_.size()) {
         size_t s = tool_buf_.find(kTC, pos);
         if (s == std::string::npos) break;
         size_t name_start = s + kTC.size();
-        size_t next_tc = tool_buf_.find(kTC, name_start);
-        size_t block_end = (next_tc == std::string::npos) ? tool_buf_.size() : next_tc;
         size_t args_pos = tool_buf_.find(kAR, name_start);
+        size_t next_tc  = (args_pos != std::string::npos)
+                              ? find_outside_strings(tool_buf_, kTC, args_pos + kAR.size())
+                              : tool_buf_.find(kTC, name_start);
+        size_t block_end = (next_tc == std::string::npos) ? tool_buf_.size() : next_tc;
         if (args_pos == std::string::npos || args_pos >= block_end) {
             // Malformed: keep as content
             utf8_c_ += tool_buf_.substr(s, block_end - s);
@@ -269,15 +289,23 @@ void StreamParser::emit_tool_calls_from_buf(Delta& d) {
         }
         std::string name = trim_ws(std::string_view(tool_buf_).substr(name_start, args_pos - name_start));
         std::string args = trim_ws(std::string_view(tool_buf_).substr(args_pos + kAR.size(), block_end - (args_pos + kAR.size())));
+        if (name.empty()) {
+            utf8_c_ += tool_buf_.substr(s, block_end - s);
+            pos = block_end;
+            continue;
+        }
         Json parsed;
         if (args.empty()) args = "{}";
-        if (Json::parse(args, parsed)) {
-            args = parsed.dump();
+        if (!Json::parse(args, parsed) || !parsed.is_object()) {
+            // Truncated or malformed JSON arguments: preserve as content rather than emitting broken tool_calls
+            utf8_c_ += tool_buf_.substr(s, block_end - s);
+            pos = block_end;
+            continue;
         }
         ToolCall tc;
         tc.id = strfmt("call_%d", ++tool_counter_);
         tc.name = std::move(name);
-        tc.arguments_json = std::move(args);
+        tc.arguments_json = parsed.dump();
         d.tool_calls.push_back(std::move(tc));
         pos = block_end;
     }

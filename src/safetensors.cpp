@@ -121,11 +121,40 @@ void SafetensorsSet::parse_shard_header(int shard_idx) {
         info.name = kv.first;
         info.shard_idx = shard_idx;
         info.dtype = parse_dtype(dt->as_string());
-        for (const auto& d : sp->arr) info.shape.push_back(d.as_int());
-        uint64_t off0 = (uint64_t)of->arr[0].as_int();
-        uint64_t off1 = (uint64_t)of->arr[1].as_int();
+        for (const auto& d : sp->arr) {
+            int64_t dv = d.as_int(-1);
+            if (dv < 0) {
+                throw std::runtime_error(strfmt("negative shape dim for tensor %s in %s",
+                                                info.name.c_str(), sh.path.c_str()));
+            }
+            info.shape.push_back(dv);
+        }
+        int64_t o0_s = of->arr[0].as_int(-1);
+        int64_t o1_s = of->arr[1].as_int(-1);
+        if (o0_s < 0 || o1_s < o0_s) {
+            throw std::runtime_error(strfmt("invalid data_offsets for tensor %s in %s",
+                                            info.name.c_str(), sh.path.c_str()));
+        }
+        uint64_t off0 = (uint64_t)o0_s;
+        uint64_t off1 = (uint64_t)o1_s;
+        if (off1 > sh.file_size || data_base > sh.file_size - off1) {
+            throw std::runtime_error(strfmt("tensor %s out of shard bounds in %s",
+                                            info.name.c_str(), sh.path.c_str()));
+        }
         info.file_offset = data_base + off0;
         info.nbytes = off1 - off0;
+        const int64_t nel = info.numel();
+        if (nel < 0) {
+            throw std::runtime_error(strfmt("shape overflow for tensor %s in %s",
+                                            info.name.c_str(), sh.path.c_str()));
+        }
+        const size_t eb = StTensorInfo::dtype_elem_bytes(info.dtype);
+        if (eb > 0 && ((uint64_t)nel > UINT64_MAX / eb || (uint64_t)nel * eb != info.nbytes)) {
+            throw std::runtime_error(strfmt("byte size mismatch for tensor %s in %s (nbytes=%llu, expected=%llu)",
+                                            info.name.c_str(), sh.path.c_str(),
+                                            (unsigned long long)info.nbytes,
+                                            (unsigned long long)((uint64_t)nel * eb)));
+        }
         map_.emplace(info.name, std::move(info));
     }
 }
@@ -141,7 +170,11 @@ const StTensorInfo& SafetensorsSet::require(const std::string& name) const {
     return *p;
 }
 
-void SafetensorsSet::read_raw(const StTensorInfo& info, void* dst) const {
+void SafetensorsSet::read_raw(const StTensorInfo& info, void* dst, size_t max_bytes) const {
+    if (max_bytes > 0 && info.nbytes > max_bytes) {
+        throw std::runtime_error(strfmt("read_raw buffer overflow for %s: need %llu bytes, capacity %zu",
+                                        info.name.c_str(), (unsigned long long)info.nbytes, max_bytes));
+    }
     const auto& sh = shards_[info.shard_idx];
     pread_exact((HANDLE)sh.handle, info.file_offset, dst, info.nbytes, sh.path.c_str());
 }
@@ -149,12 +182,13 @@ void SafetensorsSet::read_raw(const StTensorInfo& info, void* dst) const {
 std::vector<float> SafetensorsSet::read_as_f32(const std::string& name) const {
     const auto& info = require(name);
     int64_t n = info.numel();
+    if (n < 0) throw std::runtime_error(strfmt("read_as_f32 invalid shape for %s", name.c_str()));
     std::vector<float> out((size_t)n);
     if (info.dtype == StDtype::F32) {
-        read_raw(info, out.data());
+        read_raw(info, out.data(), out.size() * sizeof(float));
     } else if (info.dtype == StDtype::BF16) {
         std::vector<uint16_t> tmp((size_t)n);
-        read_raw(info, tmp.data());
+        read_raw(info, tmp.data(), tmp.size() * sizeof(uint16_t));
         for (int64_t i = 0; i < n; ++i) {
             uint32_t u = (uint32_t)tmp[i] << 16;
             std::memcpy(&out[i], &u, 4);

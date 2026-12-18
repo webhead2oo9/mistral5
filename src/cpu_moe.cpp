@@ -200,6 +200,10 @@ void CpuMoEWorker::start(const uint8_t* ram_pool,
     mid_buf_     = (float*)_aligned_malloc((size_t)kMaxBatchTopK * fe_ * sizeof(float), 64);
     mid_q_       = _aligned_malloc((size_t)kMaxBatchTopK * (fe_ / 128) * sizeof(QActPacked4), 64);
     cur_xq_      = _aligned_malloc((size_t)kMaxBatchT * (ld_ / 128) * sizeof(QActPacked4), 64);
+    if (!partial_out_ || !mid_buf_ || !mid_q_ || !cur_xq_) {
+        shutdown();
+        throw std::bad_alloc();
+    }
 
     stop_.store(false, std::memory_order_release);
     job_gen_.store(0, std::memory_order_release);
@@ -557,14 +561,18 @@ void CpuMoEWorker::run_prefill_async(const PrefillExpertJob* jobs, int n_jobs,
 {
     size_t need_xq = (size_t)T * (ld_ / 128) * sizeof(QActPacked4);
     if (need_xq > pf_xq_cap_) {
+        void* p = _aligned_malloc(need_xq, 64);
+        if (!p) throw std::bad_alloc();
         if (pf_xq_) _aligned_free(pf_xq_);
-        pf_xq_ = _aligned_malloc(need_xq, 64);
+        pf_xq_ = p;
         pf_xq_cap_ = need_xq;
     }
     size_t need_part = (size_t)n_threads_ * T * ld_ * sizeof(float);
     if (need_part > pf_partial_cap_) {
+        float* p = (float*)_aligned_malloc(need_part, 64);
+        if (!p) throw std::bad_alloc();
         if (pf_partial_) _aligned_free(pf_partial_);
-        pf_partial_ = (float*)_aligned_malloc(need_part, 64);
+        pf_partial_ = p;
         pf_partial_cap_ = need_part;
     }
     pf_jobs_   = jobs;

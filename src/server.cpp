@@ -106,6 +106,9 @@ public:
     void end() {
         if (chunk("data: [DONE]\n\n")) send_all(sock_, "0\r\n\r\n");
     }
+    void finish_chunked() {
+        if (alive_) send_all(sock_, "0\r\n\r\n");
+    }
 
 private:
     bool chunk(const std::string& payload) {
@@ -157,13 +160,58 @@ int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
         pos = e + 2;
     }
 
+    std::string raw_body = buf.substr(hdr_end + 4);
+    if (auto te_it = req.headers.find("transfer-encoding"); te_it != req.headers.end()) {
+        std::string te = lower_str(te_it->second);
+        if (te.find("chunked") == std::string::npos) {
+            err = "unsupported transfer-encoding: " + te_it->second;
+            return 501;
+        }
+        // Bounded RFC 9112 chunked transfer decoding
+        auto ensure_bytes = [&](size_t need) -> bool {
+            while (raw_body.size() < need) {
+                int n = ::recv(sock, tmp, sizeof(tmp), 0);
+                if (n <= 0) return false;
+                raw_body.append(tmp, static_cast<size_t>(n));
+                if (raw_body.size() > kMaxBody + 65536) return false;
+            }
+            return true;
+        };
+        size_t pos_c = 0;
+        req.body.clear();
+        for (;;) {
+            size_t crlf = std::string::npos;
+            while ((crlf = raw_body.find("\r\n", pos_c)) == std::string::npos) {
+                int n = ::recv(sock, tmp, sizeof(tmp), 0);
+                if (n <= 0) { err = "truncated chunked header"; return 400; }
+                raw_body.append(tmp, static_cast<size_t>(n));
+                if (raw_body.size() - pos_c > 4096) { err = "chunk header too long"; return 400; }
+            }
+            std::string sz_str = trim_str(std::string_view(raw_body).substr(pos_c, crlf - pos_c));
+            size_t semi = sz_str.find(';');
+            if (semi != std::string::npos) sz_str.resize(semi);
+            size_t chunk_sz = 0;
+            try { chunk_sz = std::stoull(sz_str, nullptr, 16); } catch (...) { err = "invalid chunk size"; return 400; }
+            pos_c = crlf + 2;
+            if (chunk_sz == 0) break;
+            if (req.body.size() + chunk_sz > kMaxBody) { err = "body too large"; return 413; }
+            if (!ensure_bytes(pos_c + chunk_sz + 2)) { err = "truncated chunked body"; return 400; }
+            req.body.append(raw_body, pos_c, chunk_sz);
+            pos_c += chunk_sz;
+            if (raw_body.compare(pos_c, 2, "\r\n") != 0) { err = "missing chunk CRLF"; return 400; }
+            pos_c += 2;
+            if (pos_c > 65536) { raw_body.erase(0, pos_c); pos_c = 0; }
+        }
+        return 0;
+    }
+
     size_t content_len = 0;
     if (auto it = req.headers.find("content-length"); it != req.headers.end()) {
         try { content_len = std::stoull(it->second); } catch (...) { err = "invalid content-length"; return 400; }
     }
     if (content_len > kMaxBody) { err = "body too large"; return 413; }
 
-    req.body = buf.substr(hdr_end + 4);
+    req.body = std::move(raw_body);
     while (req.body.size() < content_len) {
         int n = ::recv(sock, tmp, sizeof(tmp), 0);
         if (n <= 0) { err = "truncated body"; return 400; }
@@ -188,10 +236,12 @@ std::string random_id(const char* prefix) {
     return strfmt("%s-%016llx%08llx", prefix, (unsigned long long)a, (unsigned long long)(b & 0xFFFFFFFFULL));
 }
 
-SampleParams parse_sampling(const Json& body, const SampleParams& def) {
+SampleParams parse_sampling(const Json& body, const SampleParams& def, bool has_default_seed) {
     SampleParams sp = def;
-    static thread_local std::mt19937_64 rng(std::random_device{}());
-    sp.seed = rng();
+    if (!has_default_seed) {
+        static thread_local std::mt19937_64 rng(std::random_device{}());
+        sp.seed = rng();
+    }
     auto gf = [&](const char* k, float& dst) {
         if (const Json* v = body.find(k); v && v->is_number()) dst = (float)v->as_double(dst);
     };
@@ -369,6 +419,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
         };
 
         while (!stop_sched.load(std::memory_order_relaxed)) {
+        try {
             // 1. Reap cancelled or completed slots
             int n_active = 0;
             for (int sl = 0; sl < max_slots; ++sl) {
@@ -382,7 +433,15 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                         }
                         slots[sl]->cv.notify_all();
                     }
-                    if (eng) eng->reset_slot(sl);
+                    if (eng) {
+                        try {
+                            eng->reset_slot(sl);
+                        } catch (const std::exception& ex) {
+                            std::fprintf(stderr, "[server] reset_slot(%d) failed (%s); resetting engine\n", sl, ex.what());
+                            eng.reset();
+                            eng_loaded.store(false, std::memory_order_relaxed);
+                        }
+                    }
                     slots[sl].reset();
                 } else {
                     ++n_active;
@@ -620,6 +679,17 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     }
                 }
             }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[server] scheduler unexpected error (%s); failing active slots & resetting engine\n", ex.what());
+            for (int sl = 0; sl < max_slots; ++sl) {
+                if (slots[sl]) {
+                    fail_job(slots[sl], 500, ex.what());
+                    slots[sl].reset();
+                }
+            }
+            eng.reset();
+            eng_loaded.store(false, std::memory_order_relaxed);
+        }
         }
     });
     struct SchedGuard {
@@ -775,7 +845,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             else if (const Json* mt = body.find("max_tokens"); mt && mt->is_number()) job->max_tokens = (int)mt->as_int(job->max_tokens);
             if (job->max_tokens < 1) job->max_tokens = 1;
 
-            job->sp    = parse_sampling(body, opts.default_sampling);
+            job->sp    = parse_sampling(body, opts.default_sampling, opts.has_default_seed);
             job->stops = parse_stops(body);
             const Json* tools = job->is_chat ? body.find("tools") : nullptr;
             job->has_tools = (tools && tools->is_array() && !tools->arr.empty());
@@ -970,6 +1040,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     Json ev = Json::object();
                     ev.set("error", std::move(err_obj));
                     sse.send(ev);
+                    sse.finish_chunked();
                 } else {
                     send_error(client, final_err_code, "Internal Server Error", final_err_msg, "server_error");
                 }

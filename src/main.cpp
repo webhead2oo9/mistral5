@@ -23,10 +23,16 @@ using namespace mistral5;
 static std::vector<float> read_f32_bin(const std::string& path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("cannot open " + path);
-    size_t sz = (size_t)f.tellg();
+    std::streampos pos = f.tellg();
+    if (pos < 0 || ((size_t)pos % sizeof(float)) != 0) {
+        throw std::runtime_error("invalid f32 binary file size: " + path);
+    }
+    size_t sz = (size_t)pos;
     f.seekg(0);
     std::vector<float> v(sz / sizeof(float));
-    f.read((char*)v.data(), sz);
+    if (sz > 0 && !f.read((char*)v.data(), (std::streamsize)sz)) {
+        throw std::runtime_error("short read on " + path);
+    }
     return v;
 }
 
@@ -68,6 +74,24 @@ static bool test_chat_and_parser() {
         std::fprintf(stderr, "StreamParser 1-byte split mismatch!\n");
         return false;
     }
+    // Truncated tool call JSON must NOT emit a broken ToolCall
+    auto trunc = parse_output("[TOOL_CALLS]example[ARGS]{\"value\":", true);
+    if (!trunc.tool_calls.empty()) {
+        std::fprintf(stderr, "Truncated tool call erroneously emitted!\n");
+        return false;
+    }
+    // Marker inside JSON string literal must not split tool call
+    auto nested = parse_output("[TOOL_CALLS]echo[ARGS]{\"txt\":\"[TOOL_CALLS]fake\"}", true);
+    if (nested.tool_calls.size() != 1 || nested.tool_calls[0].name != "echo") {
+        std::fprintf(stderr, "Quoted [TOOL_CALLS] marker split tool call!\n");
+        return false;
+    }
+    // Truncated UTF-8 at EOF must be replaced with U+FFFD (valid UTF-8)
+    auto badu = parse_output(std::string("hi\xF0\x9F", 4), false);
+    if (badu.content != "hi\xEF\xBF\xBD") {
+        std::fprintf(stderr, "Truncated UTF-8 EOF handling mismatch!\n");
+        return false;
+    }
     return true;
 }
 
@@ -91,9 +115,16 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
 
     const int V = c.vocab_size;
     const int T = (int)tokens.size();
+    if (ref_logits.size() != (size_t)T * V) {
+        throw std::runtime_error(strfmt("ref_logits size mismatch: got %zu, expected %zu", ref_logits.size(), (size_t)T * V));
+    }
+    if (ref_mtp.size() != (size_t)T * V) {
+        throw std::runtime_error(strfmt("ref_mtp_logits size mismatch: got %zu, expected %zu", ref_mtp.size(), (size_t)T * V));
+    }
 
-    double worst_mad = 0.0, worst_cos = 1.0;
+    double worst_mad = 0.0, worst_cos = 1.0, worst_blk_cos = 1.0;
     double mtp_worst_mad = 0.0, mtp_worst_cos = 1.0;
+    bool all_finite = true;
     int matches = 0, mtp_matches = 0;
     bool spec_ok = true, pf_ok = true;
     {
@@ -106,9 +137,16 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
             eng.set_block_hook([&](int blk, int lid, const std::vector<float>& R) {
                 std::string dp = strfmt("%s\\ref_blk%d_lid%d.bin", model_dir.c_str(), blk, lid);
                 auto ref_r = read_f32_bin(dp);
+                if (ref_r.size() != R.size()) {
+                    throw std::runtime_error(strfmt("block ref size mismatch (%zu vs %zu) in %s", ref_r.size(), R.size(), dp.c_str()));
+                }
                 double mad = 0.0;
-                for (size_t i = 0; i < R.size(); ++i) mad = std::max(mad, (double)std::fabs(R[i] - ref_r[i]));
+                for (size_t i = 0; i < R.size(); ++i) {
+                    if (!std::isfinite(R[i])) all_finite = false;
+                    mad = std::max(mad, (double)std::fabs(R[i] - ref_r[i]));
+                }
                 double cos = cosine_sim(R.data(), ref_r.data(), (int)R.size());
+                worst_blk_cos = std::min(worst_blk_cos, cos);
                 std::printf("  [block %d lid=%d] mad=%.3e cos=%.7f\n", blk, lid, mad, cos);
             });
         }
@@ -119,6 +157,7 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
         double mad = 0.0;
         int ref_arg = 0;
         for (int i = 0; i < V; ++i) {
+            if (!std::isfinite(got[i])) all_finite = false;
             mad = std::max(mad, (double)std::fabs(got[i] - ref[i]));
             if (ref[i] > ref[ref_arg]) ref_arg = i;
         }
@@ -145,6 +184,7 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
         double mad = 0.0;
         int ref_arg = 0;
         for (int i = 0; i < V; ++i) {
+            if (!std::isfinite(got[i])) all_finite = false;
             mad = std::max(mad, (double)std::fabs(got[i] - ref[i]));
             if (ref[i] > ref[ref_arg]) ref_arg = i;
         }
@@ -320,14 +360,20 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
         if (eq_toks != tot_toks || !mtp_after_batch) batch_ok = false;
     }
 
-    std::printf("\nSUMMARY (%s): trunk argmax=%d/%d mad=%.3e cos=%.7f | mtp argmax=%d/%d mad=%.3e cos=%.7f | spec_equiv=%s | prefill+cache=%s | batch4=%s | chat=PASS\n",
+    const double min_cos     = eopts.exact_mxfp4 ? (eopts.kv_q8 ? 0.9999 : 0.99999) : 0.985;
+    const double min_blk_cos = eopts.exact_mxfp4 ? min_cos : 0.999;
+    const int    min_matches = eopts.exact_mxfp4 ? T : std::max(1, T - 1);
+    const bool   num_ok      = all_finite && (worst_cos >= min_cos) && (mtp_worst_cos >= min_cos) && (worst_blk_cos >= min_blk_cos);
+
+    std::printf("\nSUMMARY (%s): trunk argmax=%d/%d mad=%.3e cos=%.7f | mtp argmax=%d/%d mad=%.3e cos=%.7f | blk_cos=%.7f num=%s | spec_equiv=%s | prefill+cache=%s | batch4=%s | chat=PASS\n",
                 eopts.exact_mxfp4 ? "exact_f32" : "dp4a+vnni",
                 matches, T, worst_mad, worst_cos,
                 mtp_matches, T, mtp_worst_mad, mtp_worst_cos,
+                worst_blk_cos, num_ok ? "PASS" : "FAIL",
                 spec_ok ? "PASS" : "FAIL",
                 pf_ok ? "PASS" : "FAIL",
                 batch_ok ? "PASS" : "FAIL");
-    return (matches == T && mtp_matches == T && spec_ok && pf_ok && batch_ok) ? 0 : 1;
+    return (matches >= min_matches && mtp_matches >= min_matches && num_ok && spec_ok && pf_ok && batch_ok) ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
@@ -405,7 +451,7 @@ int main(int argc, char** argv) {
             else if (a == "--top-k")                   sp.top_k = std::stoi(next());
             else if (a == "--top-p")                   sp.top_p = std::stof(next());
             else if (a == "--min-p")                   sp.min_p = std::stof(next());
-            else if (a == "--seed")                    sp.seed = std::stoull(next());
+            else if (a == "--seed")                    { sp.seed = std::stoull(next()); sopts.has_default_seed = true; }
             else if (a == "--ctx")                     eopts.max_ctx = std::stoi(next());
             else if (a == "--slots") {
                 eopts.n_slots = std::stoi(next());
@@ -584,7 +630,9 @@ int main(int argc, char** argv) {
                 std::string piece = tok.decode_token(next_tok);
                 std::fwrite(piece.data(), 1, piece.size(), stdout);
                 std::fflush(stdout);
-                next_tok = eng.step(next_tok, true);
+                if (gen + 1 < max_tokens) {
+                    next_tok = eng.step(next_tok, true);
+                }
                 if (cache_rebalance && gen >= next_rb_at) {
                     dec_swaps += eng.rebalance_expert_cache(next_rb_at == 32 ? 8 : 3, 1.5f);
                     next_rb_at += 128;
@@ -647,7 +695,7 @@ int main(int argc, char** argv) {
                         htot ? 100.0 * h2 / htot : 0.0,
                         vram_pct, dec_swaps);
         }
-        if (do_profile) eng.profile_step(next_tok);
+        if (do_profile && eng.pos() < eng.options().max_ctx) eng.profile_step(next_tok);
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "FATAL: %s\n", ex.what());

@@ -21,6 +21,7 @@ struct ServerOptions {
     int            mtp_draft        = 1;      // 0..3 (default 1 = fastest on 3-way 4090+3060+CPU)
     bool           cache_rebalance  = true;
     SampleParams   default_sampling;          // defaults: temp=1.0, top_p=1.0, min_p=0.005
+    bool           has_default_seed = false;  // true if --seed was explicitly passed
     double         idle_unload_min  = 0.0;    // 0 = stay loaded
     VisionEncoder* vision           = nullptr;
 };

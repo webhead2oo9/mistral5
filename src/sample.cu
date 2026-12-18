@@ -143,56 +143,59 @@ __global__ void collect_kernel(const float* __restrict__ work, int n, const Samp
 }
 
 // grid rows, one block each: tau = the strictest of the floor, the k-th largest value, the top-p cut (over the
-// top-k set, at T = 1) and the min-p cut; exact, by bisection over the values' keys
-__global__ void threshold_kernel(const SampleParams* __restrict__ params, Scratch* __restrict__ scratch) {
+// top-k set, at T = 1) and the min-p cut; exact, by bisection over the values' keys.
+// Uses compact sc->cand when count <= kCand, and falls back to full logits [n] on overflow so top-k/top-p are NEVER skipped!
+__global__ void threshold_kernel(const float* __restrict__ work, int n,
+                                 const SampleParams* __restrict__ params, Scratch* __restrict__ scratch) {
     __shared__ float    sh[kDraw / 32];
     Scratch* const      sc      = scratch + blockIdx.x;
     const SampleParams  p       = *params;
     const float         max_v   = sc->max_v;
     const float         floor_v = max_v - 30.0f * fmaxf(1.0f, p.temperature);
     const uint32_t      count   = sc->count;
-    const int           c       = static_cast<int>(min(count, static_cast<uint32_t>(kCand)));
+    const bool          use_cand = (count <= static_cast<uint32_t>(kCand));
+    const float* const  src     = use_cand ? sc->cand : (work + static_cast<size_t>(blockIdx.x) * n);
+    const int           c       = use_cand ? static_cast<int>(count) : n;
     float               tau     = floor_v;
-    if (count <= static_cast<uint32_t>(kCand)) {
-        // the largest key K with at least top_k values at or above it
-        if (p.top_k > 0 && p.top_k < c) {
-            uint32_t lo = fkey(floor_v), hi = fkey(max_v) + 1;
-            while (hi - lo > 1) {
-                const uint32_t mid = lo + (hi - lo) / 2;
-                float          cnt = 0.0f;
-                for (int i = threadIdx.x; i < c; i += blockDim.x) cnt += fkey(sc->cand[i]) >= mid ? 1.0f : 0.0f;
-                if (block_sum1024(cnt, sh) >= static_cast<float>(p.top_k)) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
+
+    // the largest key K with at least top_k values at or above it
+    if (p.top_k > 0 && p.top_k < static_cast<int>(count)) {
+        uint32_t lo = fkey(floor_v), hi = fkey(max_v) + 1;
+        while (hi - lo > 1) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            float          cnt = 0.0f;
+            for (int i = threadIdx.x; i < c; i += blockDim.x) cnt += fkey(src[i]) >= mid ? 1.0f : 0.0f;
+            if (block_sum1024(cnt, sh) >= static_cast<float>(p.top_k)) {
+                lo = mid;
+            } else {
+                hi = mid;
             }
-            tau = fmaxf(tau, fval(lo));
         }
-        // the largest key K whose values above carry top_p of the mass kept so far
-        if (p.top_p < 1.0f) {
-            float w = 0.0f;
+        tau = fmaxf(tau, fval(lo));
+    }
+    // the largest key K whose values above carry top_p of the mass kept so far
+    if (p.top_p < 1.0f) {
+        float w = 0.0f;
+        for (int i = threadIdx.x; i < c; i += blockDim.x) {
+            const float v = src[i];
+            if (v >= tau) w += __expf(v - max_v);
+        }
+        const float target = p.top_p * block_sum1024(w, sh);
+        uint32_t    lo = fkey(tau), hi = fkey(max_v) + 1;
+        while (hi - lo > 1) {
+            const uint32_t mid = lo + (hi - lo) / 2;
+            float          s   = 0.0f;
             for (int i = threadIdx.x; i < c; i += blockDim.x) {
-                const float v = sc->cand[i];
-                if (v >= tau) w += __expf(v - max_v);
+                const float v = src[i];
+                if (fkey(v) >= mid) s += __expf(v - max_v);
             }
-            const float target = p.top_p * block_sum1024(w, sh);
-            uint32_t    lo = fkey(tau), hi = fkey(max_v) + 1;
-            while (hi - lo > 1) {
-                const uint32_t mid = lo + (hi - lo) / 2;
-                float          s   = 0.0f;
-                for (int i = threadIdx.x; i < c; i += blockDim.x) {
-                    const float v = sc->cand[i];
-                    if (fkey(v) >= mid) s += __expf(v - max_v);
-                }
-                if (block_sum1024(s, sh) >= target) {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
+            if (block_sum1024(s, sh) >= target) {
+                lo = mid;
+            } else {
+                hi = mid;
             }
-            tau = fmaxf(tau, fval(lo));
         }
+        tau = fmaxf(tau, fval(lo));
     }
     if (p.min_p > 0.0f) tau = fmaxf(tau, max_v + __logf(p.min_p));
     if (threadIdx.x == 0) sc->tau = tau;
@@ -282,7 +285,7 @@ void launch_rows(const float* logits, int n, int rows, const SampleParams* param
     CUDA_CHECK(cudaGetLastError());
     collect_kernel<<<dim3(kParts, rows), kThreads, 0, stream>>>(work, n, params, sc);
     CUDA_CHECK(cudaGetLastError());
-    threshold_kernel<<<rows, kDraw, 0, stream>>>(params, sc);
+    threshold_kernel<<<rows, kDraw, 0, stream>>>(work, n, params, sc);
     CUDA_CHECK(cudaGetLastError());
     draw_kernel<<<rows, kDraw, 0, stream>>>(work, n, params, sc, pos, n_prompt, seq_out, max_seq, out);
     CUDA_CHECK(cudaGetLastError());

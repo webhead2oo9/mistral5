@@ -171,8 +171,9 @@ __global__ void gpu1_persistent_mxfp4_kernel(
                 slot->y_gpu1[i] = d_y_local[i];
             }
             __threadfence_system();
-            grid.sync();
         }
+        // Unconditional grid sync BEFORE ack so even na == 0 cannot race with slower blocks reading d_meta[]!
+        grid.sync();
 
         if (blockIdx.x == 0 && threadIdx.x == 0) {
             slot->gpu1_ack = seq;
@@ -344,11 +345,12 @@ void Gpu1MoEWorker::run_prefill_impl(const PfReq& r)
     const int tot_pairs = n_pairs + n_stream_pairs;
     const int max_pairs = std::max({1, tot_pairs, n_pairs, n_stream_pairs});
     if (T > pf_cap_T_) {
-        if (d_pf_x_)        cudaFree(d_pf_x_);
-        if (d_pf_y_)        cudaFree(d_pf_y_);
-        if (d_pf_out_)      cudaFree(d_pf_out_);
-        if (d_pf_act_bf16_) cudaFree(d_pf_act_bf16_);
-        if (d_pf_xq_)       cudaFree(d_pf_xq_);
+        if (d_pf_x_)        { cudaFree(d_pf_x_);        d_pf_x_        = nullptr; }
+        if (d_pf_y_)        { cudaFree(d_pf_y_);        d_pf_y_        = nullptr; }
+        if (d_pf_out_)      { cudaFree(d_pf_out_);      d_pf_out_      = nullptr; }
+        if (d_pf_act_bf16_) { cudaFree(d_pf_act_bf16_); d_pf_act_bf16_ = nullptr; }
+        if (d_pf_xq_)       { cudaFree(d_pf_xq_);       d_pf_xq_       = nullptr; }
+        pf_cap_T_ = 0;
         CUDA_CHECK(cudaMalloc(&d_pf_x_,        (size_t)T * ld_ * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_y_,        (size_t)T * ld_ * sizeof(float)));
         CUDA_CHECK(cudaMalloc(&d_pf_out_,      (size_t)T * ld_ * sizeof(float)));
@@ -360,31 +362,32 @@ void Gpu1MoEWorker::run_prefill_impl(const PfReq& r)
         pf_cap_T_ = T;
     }
     if (n_jobs > pf_cap_jobs_) {
-        if (d_pf_jobs_) cudaFree(d_pf_jobs_);
+        if (d_pf_jobs_) { cudaFree(d_pf_jobs_); d_pf_jobs_ = nullptr; }
+        pf_cap_jobs_ = 0;
         CUDA_CHECK(cudaMalloc(&d_pf_jobs_, (size_t)n_jobs * sizeof(PrefillExpertJob)));
         pf_cap_jobs_ = n_jobs;
     }
     const int need_mid_rows = exact_f32 ? std::max(1, max_pairs) : std::max(1, T);
     if (need_mid_rows > pf_cap_mid_rows_) {
-        if (d_pf_mid_) cudaFree(d_pf_mid_);
+        if (d_pf_mid_) { cudaFree(d_pf_mid_); d_pf_mid_ = nullptr; }
+        pf_cap_mid_rows_ = 0;
         CUDA_CHECK(cudaMalloc(&d_pf_mid_, (size_t)need_mid_rows * fe_ * sizeof(float)));
         pf_cap_mid_rows_ = need_mid_rows;
     }
     if (max_pairs > pf_cap_pairs_ || (exact_f32 && !d_pf_mq_)) {
-        if (d_pf_toks_) cudaFree(d_pf_toks_);
-        if (d_pf_wts_)  cudaFree(d_pf_wts_);
-        if (h_pf_toks_) cudaFreeHost(h_pf_toks_);
-        if (h_pf_wts_)  cudaFreeHost(h_pf_wts_);
-        if (d_pf_mq_)   cudaFree(d_pf_mq_);
         const int cap_p = std::max({1, max_pairs, pf_cap_pairs_});
+        if (d_pf_toks_) { cudaFree(d_pf_toks_);     d_pf_toks_ = nullptr; }
+        if (d_pf_wts_)  { cudaFree(d_pf_wts_);      d_pf_wts_  = nullptr; }
+        if (h_pf_toks_) { cudaFreeHost(h_pf_toks_); h_pf_toks_ = nullptr; }
+        if (h_pf_wts_)  { cudaFreeHost(h_pf_wts_);  h_pf_wts_  = nullptr; }
+        if (d_pf_mq_)   { cudaFree(d_pf_mq_);       d_pf_mq_   = nullptr; }
+        pf_cap_pairs_ = 0;
         CUDA_CHECK(cudaMalloc(&d_pf_toks_, (size_t)cap_p * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_pf_wts_,  (size_t)cap_p * sizeof(float)));
         CUDA_CHECK(cudaHostAlloc(&h_pf_toks_, (size_t)cap_p * sizeof(int32_t), cudaHostAllocPortable));
         CUDA_CHECK(cudaHostAlloc(&h_pf_wts_,  (size_t)cap_p * sizeof(float),   cudaHostAllocPortable));
         if (exact_f32) {
             CUDA_CHECK(cudaMalloc(&d_pf_mq_, (size_t)cap_p * (fe_ / 32) * sizeof(GpuQActBlock32)));
-        } else {
-            d_pf_mq_ = nullptr;
         }
         pf_cap_pairs_ = cap_p;
     }

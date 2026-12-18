@@ -151,6 +151,8 @@ private:
     void enqueue_mtp_kv_only(int T);
     void rollback_gdp(int snap_idx);
     void destroy_graphs();
+    void cleanup() noexcept;
+    void capture_graph(cudaGraphExec_t& dst, const std::function<void()>& fn);
     bool use_sampler() const { return sample_params_.temperature > 0.0f; }
 
     Mistral5Config c_;
@@ -166,12 +168,14 @@ private:
     cublasHandle_t moe_cublas_[kMoeStreams]  = {};
     cudaEvent_t    moe_ev_start_             = nullptr;
     cudaEvent_t    moe_ev_done_[kMoeStreams] = {};
+    cudaEvent_t    step_ev_[32]              = {}; // protects 32-entry staging ring for async step(false)
 
     struct PrefixSnapshot {
         std::vector<int32_t> tokens;
         int                  pos = 0;
         int                  mtp_pos = 0;
         bool                 has_mtp_kv = false;
+        size_t               est_bytes  = 0;
         std::vector<float>   gdp_S;
         std::vector<float>   gdp_qhist;
         std::vector<float>   gdp_khist;
@@ -186,7 +190,9 @@ private:
         std::vector<float>   h_final;     // [dim]
     };
     std::deque<PrefixSnapshot> prefix_cache_;
-    static constexpr size_t kMaxPrefixSnapshots = 16;
+    size_t                     prefix_cache_bytes_ = 0;
+    static constexpr size_t    kMaxPrefixSnapshots = 16;
+    static constexpr size_t    kMaxPrefixBytes     = 16ULL * 1024 * 1024 * 1024; // 16 GiB host cap
     DispatchSlot*  h_slot_ = nullptr; // mapped pinned memory
     uint16_t*      h_emb_stage_  = nullptr; // pinned staging for up to 64 token embedding rows
     int32_t*       h_pos_stage_  = nullptr; // pinned staging for pos

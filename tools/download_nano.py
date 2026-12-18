@@ -77,8 +77,17 @@ def download_file(info: dict):
     lfs_sha = info.get("lfs", {}).get("oid")
     dst = OUT_DIR / name
     if dst.exists() and dst.stat().st_size == size:
-        print(f"[SKIP] {name} already complete ({size:,} B)", flush=True)
-        return
+        if lfs_sha:
+            got = sha256_file(dst)
+            if got != lfs_sha:
+                print(f"[WARN] {name} failed SHA-256 ({got} != {lfs_sha}); re-downloading...", flush=True)
+                dst.unlink()
+            else:
+                print(f"[SKIP] {name} already complete and SHA-256 verified ({size:,} B)", flush=True)
+                return
+        else:
+            print(f"[SKIP] {name} already complete ({size:,} B)", flush=True)
+            return
 
     url = f"https://huggingface.co/{REPO}/resolve/main/{name}"
     if size <= CHUNK_SIZE:
@@ -87,6 +96,10 @@ def download_file(info: dict):
         with urllib.request.urlopen(req, timeout=120) as r:
             data = r.read()
         assert len(data) == size, f"{len(data)} != {size}"
+        if lfs_sha:
+            got = hashlib.sha256(data).hexdigest()
+            if got != lfs_sha:
+                raise RuntimeError(f"SHA-256 mismatch for {name}: got {got}, expected {lfs_sha}")
         tmp = dst.with_suffix(dst.suffix + ".part")
         tmp.write_bytes(data)
         tmp.replace(dst)
@@ -146,7 +159,12 @@ def download_file(info: dict):
         print(f"[HASH] Verifying SHA-256 for {name}...", flush=True)
         got = sha256_file(part)
         if got != lfs_sha:
-            raise RuntimeError(f"SHA-256 mismatch for {name}: got {got}, expected {lfs_sha}")
+            # Invalidate corrupt partial + state so next run cleanly re-downloads
+            if state_file.exists():
+                state_file.unlink()
+            if part.exists():
+                part.unlink()
+            raise RuntimeError(f"SHA-256 mismatch for {name}: got {got}, expected {lfs_sha} (cleared corrupt partial)")
         print(f"[OK]   {name} SHA-256 verified!", flush=True)
 
     part.replace(dst)

@@ -2328,8 +2328,8 @@ __global__ void moe_join_and_norm_kernel(
     if (threadIdx.x == 0) {
         if (slot) {
             uint32_t seq = *d_seq;
-            if (wait_gpu1) { while (sys_ld_u32(&slot->gpu1_ack) < seq) {} }
-            if (wait_cpu)  { while (sys_ld_u32(&slot->cpu_ack)  < seq) {} }
+            if (wait_gpu1) { while (sys_ld_u32(&slot->gpu1_ack) != seq) {} }
+            if (wait_cpu)  { while (sys_ld_u32(&slot->cpu_ack)  != seq) {} }
             __threadfence_system();
             s_add_gpu1 = (wait_gpu1 && sys_ld_i32(&slot->n_gpu1) > 0) ? 1 : 0;
             s_add_cpu  = (wait_cpu  && sys_ld_i32(&slot->n_cpu)  > 0) ? 1 : 0;
@@ -3106,9 +3106,9 @@ __global__ void dsa_topk_f16_single_kernel(const __half* __restrict__ scores,
     }
     __syncthreads();
 
-    // Scatter equal (u == thresh) with early exit
+    // Scatter equal (u == thresh) with atomic early-exit check (race-free under CUDA memory model)
     for (int i = tid; i < n_keys; i += 512) {
-        if (s_out_idx >= (uint32_t)topk) break;
+        if (atomicAdd(&s_out_idx, 0u) >= (uint32_t)topk) break;
         const uint32_t active = __activemask();
         const bool eq = (f16_to_ordered_u16(sc_t[i]) == thresh);
         const uint32_t ballot = __ballot_sync(active, eq);
@@ -3266,7 +3266,7 @@ __global__ void dsa_topk_f16_scatter_mb_kernel(const __half* __restrict__ scores
     if (n_keys <= topk) return;
 
     uint32_t* out_idx_ptr = &g_meta[(size_t)t * 4 + 3];
-    if (equal_pass && *out_idx_ptr >= (uint32_t)topk) return;
+    if (equal_pass && atomicAdd(out_idx_ptr, 0u) >= (uint32_t)topk) return;
 
     const int chunk = (n_keys + n_splits - 1) / n_splits;
     const int beg = s * chunk;
@@ -3280,7 +3280,7 @@ __global__ void dsa_topk_f16_scatter_mb_kernel(const __half* __restrict__ scores
     const int lane = tid & 31;
 
     for (int i = beg + tid; i < end; i += 512) {
-        if (equal_pass && *out_idx_ptr >= (uint32_t)topk) break;
+        if (equal_pass && atomicAdd(out_idx_ptr, 0u) >= (uint32_t)topk) break;
         const uint32_t active = __activemask();
         const uint16_t u = f16_to_ordered_u16(sc_t[i]);
         const bool match = equal_pass ? (u == thresh) : (u > thresh);
