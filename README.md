@@ -89,6 +89,8 @@ Or use one of the ready-made Windows launchers:
 - `serve-nano-bf16.bat <model_dir>` — 64K lossless BF16 dense + MXFP4 experts
 - `serve-nano-256k.bat <model_dir>` — 256K FP16 KV
 - `serve-nano-512k.bat <model_dir>` — 512K Q8_0 KV (`3.52 GiB` KV VRAM)
+- `serve-nano-2x256k.bat <model_dir>` — **2 × 256K continuous-batching agents** (`3.31 GiB` Q8_0 KV, Vision enabled)
+- `serve-nano-3x256k.bat <model_dir>` — **3 × 256K continuous-batching agents** (`4.88 GiB` Q8_0 KV, Vision enabled)
 - `serve-nano-4x256k.bat <model_dir>` — **4 × 256K continuous-batching agents** (`6.45 GiB` Q8_0 KV, Vision enabled)
 
 ### 3. Query via OpenAI API

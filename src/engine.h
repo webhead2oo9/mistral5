@@ -34,7 +34,7 @@ struct EngineOptions {
     DenseMode dense_mode   = DenseMode::MXFP8; // BF16, MXFP8 (official qscale layers), or Q8 (all dense)
     int       draft_vocab  = 0;     // 0 = full 262k vocab for MTP draft head; e.g. 65536 for fast drafting
     int       io_threads   = 8;
-    double gpu0_reserve_gib = 1.6;
+    double gpu0_reserve_gib = 2.2;
     double gpu1_reserve_gib = 0.5;
     int  max_gpu0_experts   = -1;
     int  max_gpu1_experts   = -1;

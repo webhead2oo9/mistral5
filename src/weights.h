@@ -93,7 +93,7 @@ struct LoadOptions {
     DenseMode dense_mode      = DenseMode::BF16;
     int       io_threads      = 8;
     // Reserve margins on GPU0 (after dense + KV + scratch) and GPU1
-    double gpu0_reserve_gib = 1.6;
+    double gpu0_reserve_gib = 2.2;
     double gpu1_reserve_gib = 0.5;
     // Optional explicit limits for testing 3-way split on small models (-1 = auto by free VRAM)
     int  max_gpu0_experts = -1;

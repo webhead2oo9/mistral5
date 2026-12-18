@@ -460,6 +460,8 @@ int main(int argc, char** argv) {
                 }
             }
             else if (a == "--threads")                 eopts.cpu_threads = std::stoi(next());
+            else if (a == "--gpu0-reserve")            eopts.gpu0_reserve_gib = std::stod(next());
+            else if (a == "--gpu1-reserve")            eopts.gpu1_reserve_gib = std::stod(next());
             else if (a == "--max-gpu0-experts")        eopts.max_gpu0_experts = std::stoi(next());
             else if (a == "--max-gpu1-experts")        eopts.max_gpu1_experts = std::stoi(next());
             else if (a == "-p" || a == "--prompt")     prompt = next();
