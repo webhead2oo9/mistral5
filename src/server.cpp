@@ -268,10 +268,10 @@ struct BatchJob {
     std::vector<std::string> stops;
 
     // Input representation
-    std::vector<PromptPiece> pieces;     // for multimodal chat (materialized on scheduler thread)
-    std::vector<std::string> img_urls;   // for multimodal chat
-    std::vector<int32_t>     prompt_ids;
-    std::vector<uint16_t>    prompt_embeds;
+    std::vector<PromptPiece>                pieces;      // for multimodal chat (materialized on scheduler thread)
+    std::vector<std::pair<RgbImage, uint64_t>> decoded_imgs; // fetched & decoded off-scheduler on HTTP thread!
+    std::vector<int32_t>                    prompt_ids;
+    std::vector<uint16_t>                   prompt_embeds;
 
     // Scheduler-owned state (only touched by scheduler thread)
     enum State { PENDING, PREFILLING, DECODING, DONE };
@@ -382,6 +382,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                         }
                         slots[sl]->cv.notify_all();
                     }
+                    if (eng) eng->reset_slot(sl);
                     slots[sl].reset();
                 } else {
                     ++n_active;
@@ -412,11 +413,14 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 }
                 for (int sl = 0; sl < max_slots && !pending_q.empty(); ++sl) {
                     if (slots[sl]) continue;
-                    auto job = pending_q.front();
-                    pending_q.pop_front();
-                    if (job->cancelled.load(std::memory_order_relaxed)) continue;
-                    slots[sl] = job;
-                    ++n_active;
+                    while (!pending_q.empty()) {
+                        auto job = pending_q.front();
+                        pending_q.pop_front();
+                        if (job->cancelled.load(std::memory_order_relaxed)) continue;
+                        slots[sl] = job;
+                        ++n_active;
+                        break;
+                    }
                 }
                 active_count.store(n_active, std::memory_order_relaxed);
                 queued_count.store((int)pending_q.size(), std::memory_order_relaxed);
@@ -433,8 +437,9 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                         const int dim = e.config().dim;
                         const uint16_t* emb_table = e.weights().tok_embeddings();
                         std::vector<EncodedImage> encoded_imgs;
-                        for (const auto& u : job->img_urls) {
-                            encoded_imgs.push_back(opts.vision->encode_url(u, false));
+                        encoded_imgs.reserve(job->decoded_imgs.size());
+                        for (const auto& di : job->decoded_imgs) {
+                            encoded_imgs.push_back(opts.vision->encode_rgb(di.first, di.second));
                         }
                         for (const auto& p : job->pieces) {
                             if (p.image_idx >= 0) {
@@ -463,7 +468,8 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                             }
                         }
                         job->pieces.clear();
-                        job->img_urls.clear();
+                        job->decoded_imgs.clear();
+                        job->decoded_imgs.shrink_to_fit();
                     }
 
                     if (job->prompt_ids.empty()) {
@@ -485,7 +491,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     job->use_mtp = (opts.mtp_draft > 0 && e.has_mtp());
                     int cached = 0;
                     if (!job->has_images) {
-                        cached = e.restore_longest_prefix_slot(sl, job->prompt_ids);
+                        cached = e.restore_longest_prefix_slot(sl, job->prompt_ids, /*restore_mtp_kv=*/(sl == 0 && job->use_mtp));
                     } else {
                         e.reset_slot(sl);
                     }
@@ -616,14 +622,26 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             }
         }
     });
+    struct SchedGuard {
+        std::atomic<bool>& stop;
+        std::condition_variable& cv;
+        std::thread& th;
+        ~SchedGuard() {
+            stop.store(true);
+            cv.notify_all();
+            if (th.joinable()) th.join();
+        }
+    } sched_guard{stop_sched, sched_cv, sched_thread};
 
     SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (listen_sock == INVALID_SOCKET) {
-        stop_sched.store(true);
-        sched_cv.notify_all();
-        sched_thread.join();
         throw std::runtime_error("socket() failed");
     }
+    struct ListenGuard {
+        SOCKET s;
+        ~ListenGuard() { if (s != INVALID_SOCKET) ::closesocket(s); }
+    } listen_guard{listen_sock};
+
     int yes = 1;
     ::setsockopt(listen_sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
 
@@ -633,24 +651,12 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
     if (opts.host == "0.0.0.0" || opts.host.empty()) {
         addr.sin_addr.s_addr = INADDR_ANY;
     } else if (::inet_pton(AF_INET, opts.host.c_str(), &addr.sin_addr) != 1) {
-        ::closesocket(listen_sock);
-        stop_sched.store(true);
-        sched_cv.notify_all();
-        sched_thread.join();
         throw std::runtime_error("invalid bind host: " + opts.host);
     }
     if (::bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        ::closesocket(listen_sock);
-        stop_sched.store(true);
-        sched_cv.notify_all();
-        sched_thread.join();
         throw std::runtime_error(strfmt("bind(%s:%d) failed", opts.host.c_str(), opts.port));
     }
     if (::listen(listen_sock, 32) != 0) {
-        ::closesocket(listen_sock);
-        stop_sched.store(true);
-        sched_cv.notify_all();
-        sched_thread.join();
         throw std::runtime_error("listen() failed");
     }
 
@@ -787,9 +793,15 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                         send_error(client, 400, "Bad Request", "server started without --vision; cannot process image_url");
                         return;
                     }
+                    // Fetch & decode image bytes on this HTTP thread so slow URLs never stall active decoding slots!
+                    job->decoded_imgs.reserve(img_urls.size());
+                    for (const auto& u : img_urls) {
+                        auto bytes = fetch_image_url(u, false);
+                        uint64_t h = hash_bytes64(bytes);
+                        job->decoded_imgs.emplace_back(decode_image_bytes(bytes), h);
+                    }
                     job->has_images = true;
                     job->pieces     = std::move(pieces);
-                    job->img_urls   = std::move(img_urls);
                 } else {
                     for (const auto& p : pieces) {
                         auto seg = tok.encode(p.text, false, p.special);
@@ -934,15 +946,34 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 emit_delta(d);
             }
 
-            int prompt_len = 0, cached_toks = 0;
+            int prompt_len = 0, cached_toks = 0, final_err_code = 0;
+            std::string final_err_msg;
             double prefill_ms = 0.0, decode_ms = 0.0;
             {
                 std::lock_guard<std::mutex> lk(job->mtx);
-                prompt_len  = job->prompt_len;
-                cached_toks = job->cached_toks;
-                prefill_ms  = job->prefill_ms;
-                decode_ms   = (job->decode_ms > 0.0) ? job->decode_ms : ms_since(job->t_dec0);
-                hit_eos     = hit_eos || job->hit_eos;
+                prompt_len     = job->prompt_len;
+                cached_toks    = job->cached_toks;
+                prefill_ms     = job->prefill_ms;
+                decode_ms      = (job->decode_ms > 0.0) ? job->decode_ms : ms_since(job->t_dec0);
+                hit_eos        = hit_eos || job->hit_eos;
+                final_err_code = job->http_err_code;
+                final_err_msg  = job->err_msg;
+            }
+
+            if (final_err_code != 0) {
+                std::fprintf(stderr, "[server] decode error (%d) on %s: %s\n",
+                             final_err_code, job->path.c_str(), final_err_msg.c_str());
+                if (job->stream) {
+                    Json err_obj = Json::object();
+                    err_obj.set("message", final_err_msg);
+                    err_obj.set("type", "server_error");
+                    Json ev = Json::object();
+                    ev.set("error", std::move(err_obj));
+                    sse.send(ev);
+                } else {
+                    send_error(client, final_err_code, "Internal Server Error", final_err_msg, "server_error");
+                }
+                return;
             }
 
             const char* finish_reason = !acc_tools.empty() ? "tool_calls"
@@ -1021,13 +1052,15 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
     for (;;) {
         SOCKET client = ::accept(listen_sock, nullptr, nullptr);
         if (client == INVALID_SOCKET) continue;
-        std::thread(handle_client, client).detach();
+        try {
+            std::thread(handle_client, client).detach();
+        } catch (const std::exception& ex) {
+            send_error(client, 503, "Service Unavailable",
+                       std::string("failed to spawn worker thread: ") + ex.what(), "server_error");
+            ::closesocket(client);
+        }
     }
 
-    stop_sched.store(true);
-    sched_cv.notify_all();
-    if (sched_thread.joinable()) sched_thread.join();
-    ::closesocket(listen_sock);
     return 0;
 }
 

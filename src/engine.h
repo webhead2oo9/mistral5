@@ -86,7 +86,7 @@ public:
     void save_prefix_slot(int slot, const std::vector<int32_t>& tokens);
     // Finds longest cached strict prefix of `tokens`, restores GPU0 KV+GDP+h_final state, returns matched length (0 if miss).
     int  restore_longest_prefix(const std::vector<int32_t>& tokens);
-    int  restore_longest_prefix_slot(int slot, const std::vector<int32_t>& tokens);
+    int  restore_longest_prefix_slot(int slot, const std::vector<int32_t>& tokens, bool restore_mtp_kv = true);
     void clear_prefix_cache();
     size_t prefix_cache_size() const { return prefix_cache_.size(); }
 
@@ -275,7 +275,7 @@ private:
     float*         d_mtp_x_      = nullptr; // [kMaxVerifyT * dim]
     float*         d_mtp_res_    = nullptr; // [dim]
 
-    // GDP scratch (sized for kMaxVerifyT)
+    // GDP scratch (sized for kMaxBatchT)
     float*         d_gdp_q_raw_  = nullptr;
     float*         d_gdp_k_raw_  = nullptr;
     float*         d_gdp_v_raw_  = nullptr;
@@ -288,37 +288,37 @@ private:
     float*         d_gdp_o_      = nullptr;
     float*         d_gdp_no_     = nullptr;
 
-    // SDSA + DSA scratch (sized for kMaxVerifyT)
-    float*         d_attn_q_     = nullptr; // [kMaxVerifyT * n_heads * head_dim]
-    float*         d_attn_k_     = nullptr; // [kMaxVerifyT * head_dim]
-    float*         d_attn_v_     = nullptr; // [kMaxVerifyT * head_dim]
-    float*         d_attn_o_     = nullptr; // [kMaxVerifyT * n_heads * head_dim]
-    float*         d_attn_split_ = nullptr; // [kMaxVerifyT * n_heads * kSdsaSplits * (head_dim + 2)]
-    float*         d_idx_qin_    = nullptr; // [kMaxVerifyT * dim]
-    float*         d_idx_q_      = nullptr; // [kMaxVerifyT * dsa_h * dsa_d]
-    float*         d_idx_k_raw_  = nullptr; // [kMaxVerifyT * dsa_d]
-    float*         d_idx_k_      = nullptr; // [kMaxVerifyT * dsa_d]
-    float*         d_idx_w_      = nullptr; // [kMaxVerifyT * dsa_h]
-    float*         d_dsa_scores_ = nullptr; // [kMaxVerifyT * max_ctx]
-    int32_t*       d_dsa_sel_    = nullptr; // [kMaxVerifyT * dsa_topk]
+    // SDSA + DSA scratch (sized for kMaxBatchT)
+    float*         d_attn_q_     = nullptr; // [kMaxBatchT * n_heads * head_dim]
+    float*         d_attn_k_     = nullptr; // [kMaxBatchT * head_dim]
+    float*         d_attn_v_     = nullptr; // [kMaxBatchT * head_dim]
+    float*         d_attn_o_     = nullptr; // [kMaxBatchT * n_heads * head_dim]
+    float*         d_attn_split_ = nullptr; // [kMaxBatchT * n_heads * kSdsaSplits * (head_dim + 2)]
+    float*         d_idx_qin_    = nullptr; // [kMaxBatchT * dim]
+    float*         d_idx_q_      = nullptr; // [kMaxBatchT * dsa_h * dsa_d]
+    float*         d_idx_k_raw_  = nullptr; // [kMaxBatchT * dsa_d]
+    float*         d_idx_k_      = nullptr; // [kMaxBatchT * dsa_d]
+    float*         d_idx_w_      = nullptr; // [kMaxBatchT * dsa_h]
+    float*         d_dsa_scores_ = nullptr; // [kMaxBatchT * max_ctx]
+    int32_t*       d_dsa_sel_    = nullptr; // [kMaxBatchT * dsa_topk]
 
-    // FFN / MoE scratch (sized for kMaxVerifyT)
-    float*          d_ffn_h_      = nullptr; // [kMaxVerifyT * max(hidden_dim, expert_hidden)]
-    float*          d_shared_out_ = nullptr; // [kMaxVerifyT * dim]
-    float*          d_router_log_ = nullptr; // [kMaxVerifyT * n_experts]
-    float*          d_latent_     = nullptr; // [kMaxVerifyT * expert_latent]
+    // FFN / MoE scratch (sized for kMaxBatchT)
+    float*          d_ffn_h_      = nullptr; // [kMaxBatchT * max(hidden_dim, expert_hidden)]
+    float*          d_shared_out_ = nullptr; // [kMaxBatchT * dim]
+    float*          d_router_log_ = nullptr; // [kMaxBatchT * n_experts]
+    float*          d_latent_     = nullptr; // [kMaxBatchT * expert_latent]
     Gpu0RouteBuf*   d_gpu0_route_ = nullptr;
-    GpuQActBlock32* d_gpu0_xq_    = nullptr; // [kMaxVerifyT * (expert_latent / 32)]
+    GpuQActBlock32* d_gpu0_xq_    = nullptr; // [kMaxBatchT * (expert_latent / 32)]
     float*          d_gpu0_mid_   = nullptr; // [kMaxBatchTopK * expert_hidden]
     GpuQActBlock32* d_gpu0_mq_    = nullptr; // [kMaxBatchTopK * (expert_hidden / 32)]
-    float*          d_gpu0_y_     = nullptr; // [kMaxVerifyT * expert_latent]
-    float*          d_routed_n_   = nullptr; // [kMaxVerifyT * expert_latent]
-    float*          d_routed_out_ = nullptr; // [kMaxVerifyT * dim]
+    float*          d_gpu0_y_     = nullptr; // [kMaxBatchT * expert_latent]
+    float*          d_routed_n_   = nullptr; // [kMaxBatchT * expert_latent]
+    float*          d_routed_out_ = nullptr; // [kMaxBatchT * dim]
 
-    // Logits & pick (sized for kMaxVerifyT)
-    float*          d_logits_     = nullptr; // [kMaxVerifyT * vocab_size]
-    int32_t*        d_pick_       = nullptr; // [kMaxVerifyT]
-    DenseQ8Act32*   d_dense_xq_   = nullptr; // [kMaxVerifyT * max_in_dim / 32]
+    // Logits & pick (sized for kMaxBatchT)
+    float*          d_logits_     = nullptr; // [kMaxBatchT * vocab_size]
+    int32_t*        d_pick_       = nullptr; // [kMaxBatchT]
+    DenseQ8Act32*   d_dense_xq_   = nullptr; // [kMaxBatchT * max_in_dim / 32]
 
     std::vector<void*> gpu0_bufs_;
     std::function<void(int, int, const std::vector<float>&)> block_hook_;

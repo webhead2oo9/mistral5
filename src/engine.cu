@@ -30,6 +30,7 @@ Engine::Engine(const SafetensorsSet& st, const Mistral5Config& c, const EngineOp
 
     // Estimate KV + GDP state + GDP rollback snapshots + scratch bytes on GPU0 BEFORE sizing GPU0 expert pool
     n_slots_ = std::max(1, std::min(kMaxSlots, opts_.n_slots));
+    opts_.n_slots = n_slots_;
     const bool has_mtp_file = (opts_.load_mtp && c_.has_mtp && st.has("mtp_linear.weight"));
     mtp_kv_idx_   = n_slots_ * c_.n_attn;
     n_attn_slots_ = mtp_kv_idx_ + (has_mtp_file ? 1 : 0);
@@ -877,14 +878,22 @@ void Engine::step_batch(const int* slots, const int32_t* tokens, int B, int32_t*
         throw std::runtime_error(strfmt("step_batch invalid B=%d (n_slots=%d)", B, n_slots_));
     }
 
+    // Validate all batch inputs BEFORE mutating any slot or MTP state!
+    uint32_t seen_mask = 0u;
+    for (int b = 0; b < B; ++b) {
+        const int sl = slots[b];
+        if (sl < 0 || sl >= n_slots_) throw std::runtime_error("step_batch invalid slot index");
+        if (seen_mask & (1u << sl)) throw std::runtime_error(strfmt("step_batch duplicate slot %d", sl));
+        seen_mask |= (1u << sl);
+        if (slot_pos_[sl] >= opts_.max_ctx) {
+            throw std::runtime_error(strfmt("slot %d exceeded max_ctx=%d", sl, opts_.max_ctx));
+        }
+    }
+
     // Keep MTP KV caught up for mtp_owner_slot_ BEFORE overwriting d_slot_h_final_[mtp_owner_slot_]
     // (async on stream_, zero host sync barrier!)
     for (int b = 0; b < B; ++b) {
         const int sl = slots[b];
-        if (sl < 0 || sl >= n_slots_) throw std::runtime_error("step_batch invalid slot index");
-        if (slot_pos_[sl] >= opts_.max_ctx) {
-            throw std::runtime_error(strfmt("slot %d exceeded max_ctx=%d", sl, opts_.max_ctx));
-        }
         if (slot_mtp_valid(sl)) {
             CUDA_CHECK(cudaSetDevice(0));
             uint16_t* emb_m = h_emb_stage_ + 52ULL * c_.dim;
@@ -1441,6 +1450,7 @@ void Engine::profile_step(int32_t token_id) {
         launch_argmax(d_logits_, d_pick_, c_.vocab_size, stream_, 1);
     });
     ++pos_;
+    slot_pos_[0] = pos_;
     double tot = t_route + t_gdp + t_sdsa + t_ffn + t_shared + t_gpu0_moe + t_join + t_up + t_head;
     std::printf("[profile 1-tok] total=%.2fms | route=%.2f gdp=%.2f sdsa=%.2f ffn=%.2f shared=%.2f gpu0_moe=%.2f join_wait=%.2f up=%.2f head=%.2f\n",
                 tot, t_route, t_gdp, t_sdsa, t_ffn, t_shared, t_gpu0_moe, t_join, t_up, t_head);
@@ -2509,10 +2519,10 @@ void Engine::save_prefix_slot(int slot, const std::vector<int32_t>& tokens) {
 }
 
 int Engine::restore_longest_prefix(const std::vector<int32_t>& tokens) {
-    return restore_longest_prefix_slot(0, tokens);
+    return restore_longest_prefix_slot(0, tokens, true);
 }
 
-int Engine::restore_longest_prefix_slot(int slot, const std::vector<int32_t>& tokens) {
+int Engine::restore_longest_prefix_slot(int slot, const std::vector<int32_t>& tokens, bool restore_mtp_kv) {
     if (slot < 0 || slot >= n_slots_) throw std::runtime_error("restore_longest_prefix_slot invalid slot");
     int best_idx = -1;
     size_t best_len = 0;
@@ -2531,7 +2541,7 @@ int Engine::restore_longest_prefix_slot(int slot, const std::vector<int32_t>& to
     }
 
     const auto& snap = prefix_cache_[(size_t)best_idx];
-    const bool restore_mtp = snap.has_mtp_kv && has_mtp() &&
+    const bool restore_mtp = restore_mtp_kv && snap.has_mtp_kv && has_mtp() &&
                              (mtp_owner_slot_ == -1 || mtp_owner_slot_ == slot || slot == 0);
     if (!restore_mtp && mtp_owner_slot_ == slot) {
         mtp_owner_slot_ = -1;

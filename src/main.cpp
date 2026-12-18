@@ -407,7 +407,12 @@ int main(int argc, char** argv) {
             else if (a == "--min-p")                   sp.min_p = std::stof(next());
             else if (a == "--seed")                    sp.seed = std::stoull(next());
             else if (a == "--ctx")                     eopts.max_ctx = std::stoi(next());
-            else if (a == "--slots")                   eopts.n_slots = std::stoi(next());
+            else if (a == "--slots") {
+                eopts.n_slots = std::stoi(next());
+                if (eopts.n_slots < 1 || eopts.n_slots > kMaxSlots) {
+                    throw std::runtime_error(strfmt("--slots must be between 1 and %d (got %d)", kMaxSlots, eopts.n_slots));
+                }
+            }
             else if (a == "--threads")                 eopts.cpu_threads = std::stoi(next());
             else if (a == "--max-gpu0-experts")        eopts.max_gpu0_experts = std::stoi(next());
             else if (a == "--max-gpu1-experts")        eopts.max_gpu1_experts = std::stoi(next());

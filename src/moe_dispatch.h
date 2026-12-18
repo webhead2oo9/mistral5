@@ -23,14 +23,14 @@ struct ExpertLoc {
 };
 
 // Shared mapped pinned-memory slot visible to GPU0 (4090), GPU1 (3060), and CPU (7950X3D).
-// Supports both T=1 single-token decode and T=2..4 batched MTP verify in ONE roundtrip per layer!
+// Supports T=1 single-token decode, T=2..4 MTP verify, and B=1..kMaxBatchT continuous batching in ONE roundtrip!
 struct alignas(64) DispatchSlot {
     volatile uint32_t req_seq;
     volatile uint32_t cpu_ack;
     volatile uint32_t gpu1_ack;
     volatile uint32_t stop_flag;
 
-    int32_t batch_T;       // 1..kMaxVerifyT
+    int32_t batch_T;       // 1..kMaxBatchT
     int32_t n_cpu;
     int32_t n_gpu1;
     int32_t latent_dim;
@@ -52,7 +52,7 @@ struct alignas(64) DispatchSlot {
     alignas(64) float y_gpu1[kMaxBatchT * kMaxLatent];
 };
 
-// GPU0-local routing result for GPU0-resident experts of the current layer (T=1..kMaxVerifyT)
+// GPU0-local routing result for GPU0-resident experts of the current layer (T=1..kMaxBatchT)
 struct Gpu0RouteBuf {
     int32_t batch_T;
     int32_t n_gpu0;

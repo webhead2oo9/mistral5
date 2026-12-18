@@ -52,7 +52,7 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 | `--draft-vocab <N>` | `0` (full 262k) | Truncate MTP draft LM head rows (`65536` cuts `mtp_step` from 1.52 ms to 0.63 ms) |
 | `--vision` | off | Load Pixtral 30-layer ViT + 2×2 PatchMerger into host RAM (~3.11 GiB RAM, **0 VRAM idle**) |
 | `--ctx <N>` | `8192` | Max context length per slot (up to `1048576`; `11.0 MiB` FP16 / `6.87 MiB` Q8_0 KV per 1K tokens) |
-| `--slots <1..8>` | `1` | Concurrent continuous-batching slots (each slot has independent KV, GDP state, and `SampleParams`; solo `B=1` auto-uses MTP `K=1`, `B≥2` uses CUDA-Graphed `step_batch` + 1024-tok interleaved chunked prefill) |
+| `--slots <1..8>` | `1` | Concurrent continuous-batching slots (each slot has independent KV, GDP state, and `SampleParams`; solo `B=1` on slot 0 auto-uses MTP `--mtp-draft`, `B≥2` uses CUDA-Graphed `step_batch` + 1024-tok interleaved chunked prefill) |
 | `--no-gpu1` / `--threads <N>` | off / `16` | Disable secondary GPU (`GPU 1`) or set AVX-512 CPU MoE worker thread count |
 | `--no-graph` | off | Disable CUDA Graphs |
 | `--no-cache-rebalance` | off | Disable dynamic hot-expert VRAM cache promotion |

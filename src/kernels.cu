@@ -1331,7 +1331,7 @@ __global__ void sdsa_attn_splitk_kernel(const float* __restrict__ q,
     const float qd = q[((size_t)t * n_heads + h) * head_dim + d];
     const float inv_sqrt_hd = rsqrtf((float)head_dim);
 
-    __shared__ float s_red[8]; // head_dim <= 256 -> <= 8 warps
+    __shared__ float s_red[2][8]; // double-buffered to eliminate WAR race across iterations (head_dim <= 256 -> <= 8 warps)
     const int wid = d >> 5;
     const int lane = d & 31;
     const int n_warps = head_dim >> 5;
@@ -1341,16 +1341,17 @@ __global__ void sdsa_attn_splitk_kernel(const float* __restrict__ q,
     float acc = 0.0f;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
         int j = use_sparse ? sp_t[idx] : idx;
         float prod = qd * __half2float(k_cache[(size_t)j * head_dim + d]);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
@@ -1445,7 +1446,7 @@ __global__ void sdsa_attn_splitk_q8_kernel(const float* __restrict__ q,
     const float qd = q[((size_t)t * n_heads + h) * head_dim + d];
     const float inv_sqrt_hd = rsqrtf((float)head_dim);
 
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
     const int wid = d >> 5;
     const int lane = d & 31;
     const int n_warps = head_dim >> 5;
@@ -1455,17 +1456,18 @@ __global__ void sdsa_attn_splitk_q8_kernel(const float* __restrict__ q,
     float acc = 0.0f;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
         int j = use_sparse ? sp_t[idx] : idx;
         float ks = __half2float(k_sc[(size_t)j * n_warps + wid]);
         float prod = qd * ((float)k_q8[(size_t)j * head_dim + d] * ks);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
@@ -1927,7 +1929,7 @@ __global__ void sdsa_attn_splitk_batch_kernel(const float* __restrict__ q,
     const float qd = q[((size_t)b * n_heads + h) * head_dim + d];
     const float inv_sqrt_hd = rsqrtf((float)head_dim);
 
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
     const int wid = d >> 5;
     const int lane = d & 31;
     const int n_warps = head_dim >> 5;
@@ -1937,16 +1939,17 @@ __global__ void sdsa_attn_splitk_batch_kernel(const float* __restrict__ q,
     float acc = 0.0f;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
         int j = use_sparse ? sp_b[idx] : idx;
         float prod = qd * __half2float(kc[(size_t)j * head_dim + d]);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
@@ -2022,7 +2025,7 @@ __global__ void sdsa_attn_splitk_q8_batch_kernel(const float* __restrict__ q,
     const float qd = q[((size_t)b * n_heads + h) * head_dim + d];
     const float inv_sqrt_hd = rsqrtf((float)head_dim);
 
-    __shared__ float s_red[8];
+    __shared__ float s_red[2][8];
     const int wid = d >> 5;
     const int lane = d & 31;
     const int n_warps = head_dim >> 5;
@@ -2032,17 +2035,18 @@ __global__ void sdsa_attn_splitk_q8_batch_kernel(const float* __restrict__ q,
     float acc = 0.0f;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
         int j = use_sparse ? sp_b[idx] : idx;
         float ks = __half2float(ks_arr[(size_t)j * n_warps + wid]);
         float prod = qd * ((float)kq[(size_t)j * head_dim + d] * ks);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
-        if (lane == 0) s_red[wid] = prod;
+        if (lane == 0) s_red[rbuf][wid] = prod;
         __syncthreads();
         float dot = 0.0f;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
-            if (w < n_warps) dot += s_red[w];
+            if (w < n_warps) dot += s_red[rbuf][w];
         }
         float sc = dot * inv_sqrt_hd;
         float m_new = fmaxf(m, sc);
