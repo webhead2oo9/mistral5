@@ -213,14 +213,14 @@ void Gpu1MoEWorker::init(int device,
     CUBLAS_CHECK(cublasCreate(&cublas_));
     CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
     CUDA_CHECK(cudaMalloc(&d_mid_, (size_t)kMaxBatchTopK * fe_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_xq_, (size_t)kMaxVerifyT * (ld_ / 32) * sizeof(GpuQActBlock32)));
+    CUDA_CHECK(cudaMalloc(&d_xq_, (size_t)kMaxBatchT * (ld_ / 32) * sizeof(GpuQActBlock32)));
     CUDA_CHECK(cudaMalloc(&d_mq_, (size_t)kMaxBatchTopK * (fe_ / 32) * sizeof(GpuQActBlock32)));
     CUDA_CHECK(cudaMalloc(&d_sync_slots_, kMaxBatchTopK * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_sync_toks_,  kMaxBatchTopK * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_meta_, 8 * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_sync_wts_, kMaxBatchTopK * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sync_x_, (size_t)kMaxVerifyT * ld_ * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&d_sync_y_, (size_t)kMaxVerifyT * ld_ * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sync_x_, (size_t)kMaxBatchT * ld_ * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_sync_y_, (size_t)kMaxBatchT * ld_ * sizeof(float)));
     CUDA_CHECK(cudaHostAlloc((void**)&h_local_stop_, sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable));
     *h_local_stop_ = 0;
     pf_stop_     = false;

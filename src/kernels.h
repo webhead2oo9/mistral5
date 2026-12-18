@@ -59,6 +59,58 @@ void launch_gdp_recur_step(float* S, const float* q, const float* k, const float
 void launch_gdp_mamba2_gate_norm(const float* o, const float* gate_raw, const float* o_norm,
                                  float* out, int v_heads, int v_dim, float eps, cudaStream_t s, int T = 1);
 
+// Multi-slot continuous-batching GDP & SDSA decode kernels (B independent slots in parallel!)
+void launch_gdp_conv1d_silu_batch(float* conv_hist_base, size_t slot_hist_stride,
+                                  const int32_t* d_slots,
+                                  const float* x_in, const float* cw, float* x_out,
+                                  int channels, int k, int B, cudaStream_t s);
+void launch_gdp_recur_step_batch(float* S_base, size_t slot_S_stride,
+                                 const int32_t* d_slots,
+                                 const float* q, const float* k, const float* v,
+                                 const float* dec_raw, const float* beta_raw,
+                                 const float* a_log, const float* dt_bias,
+                                 float* o_out,
+                                 int qk_heads, int v_heads, int qk_dim, int v_dim,
+                                 int nh, float decay_lb, int B, cudaStream_t s);
+void launch_kv_store_f16_batch(const float* k, const float* v, const float* idx_k,
+                               __half* k_cache_base, __half* v_cache_base, __half* idx_k_base,
+                               size_t slot_kv_stride, size_t slot_idx_stride,
+                               const int32_t* d_slots, const int32_t* d_pos_batch,
+                               int head_dim, int dsa_head_dim, int B, cudaStream_t s);
+void launch_kv_store_q8_batch(const float* k, const float* v, const float* idx_k,
+                              int8_t* k_q8_base, __half* k_sc_base,
+                              int8_t* v_q8_base, __half* v_sc_base,
+                              __half* idx_k_base,
+                              size_t slot_kv_stride, size_t slot_sc_stride, size_t slot_idx_stride,
+                              const int32_t* d_slots, const int32_t* d_pos_batch,
+                              int head_dim, int dsa_head_dim, int B, cudaStream_t s);
+void launch_dsa_score_batch(const float* qi, const float* wi_raw,
+                            const __half* idx_k_base, size_t slot_idx_stride,
+                            float* scores,
+                            const int32_t* d_slots, const int32_t* d_pos_batch,
+                            int max_n_keys, int topk,
+                            int dsa_heads, int dsa_head_dim, int B, cudaStream_t s);
+void launch_dsa_topk_batch(const float* scores, int32_t* sel_pos,
+                           const int32_t* d_pos_batch, int max_n_keys,
+                           int topk, int B, cudaStream_t s);
+void launch_sdsa_attn_decode_batch(const float* q,
+                                   const __half* k_cache_base, const __half* v_cache_base,
+                                   size_t slot_kv_stride,
+                                   const int32_t* sel_pos,
+                                   const int32_t* d_slots, const int32_t* d_pos_batch,
+                                   int dsa_topk,
+                                   float* attn_out, float* split_buf,
+                                   int n_heads, int head_dim, int B, cudaStream_t s);
+void launch_sdsa_attn_decode_q8_batch(const float* q,
+                                      const int8_t* k_q8_base, const __half* k_sc_base,
+                                      const int8_t* v_q8_base, const __half* v_sc_base,
+                                      size_t slot_kv_stride, size_t slot_sc_stride,
+                                      const int32_t* sel_pos,
+                                      const int32_t* d_slots, const int32_t* d_pos_batch,
+                                      int dsa_topk,
+                                      float* attn_out, float* split_buf,
+                                      int n_heads, int head_dim, int B, cudaStream_t s);
+
 // NoPE Sparse MQA + DSA Indexer (device-pointer d_pos for CUDA Graph compatibility, supports T=1..4!)
 void launch_kv_store_f16(const float* k, const float* v, const float* idx_k,
                          __half* k_cache, __half* v_cache, __half* idx_k_cache,

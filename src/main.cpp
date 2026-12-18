@@ -89,12 +89,15 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
     auto ref_logits = read_f32_bin(model_dir + "\\ref_logits.bin");
     auto ref_mtp    = read_f32_bin(model_dir + "\\ref_mtp_logits.bin");
 
-    Engine eng(st, c, eopts);
     const int V = c.vocab_size;
     const int T = (int)tokens.size();
 
     double worst_mad = 0.0, worst_cos = 1.0;
-    int matches = 0;
+    double mtp_worst_mad = 0.0, mtp_worst_cos = 1.0;
+    int matches = 0, mtp_matches = 0;
+    bool spec_ok = true, pf_ok = true;
+    {
+    Engine eng(st, c, eopts);
     std::vector<float> got;
     std::vector<int32_t> trunk_picks;
 
@@ -133,8 +136,6 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
     eng.set_block_hook(nullptr);
 
     eng.reset();
-    double mtp_worst_mad = 0.0, mtp_worst_cos = 1.0;
-    int mtp_matches = 0;
     for (int pos = 0; pos < T; ++pos) {
         int32_t tp = eng.step(tokens[pos], pos == T - 1);
         int32_t next_tok = (pos + 1 < T) ? tokens[pos + 1] : tp;
@@ -155,7 +156,6 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
                     pos, next_tok, mpick, ref_arg, mad, cos);
     }
 
-    bool spec_ok = true;
     const int kGenLen = 16;
     for (int mode = 0; mode < 2; ++mode) {
         SampleParams sp;
@@ -207,7 +207,6 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
         }
     }
 
-    bool pf_ok = true;
     {
         eng.reset();
         SampleParams gsp; gsp.temperature = 0.0f;
@@ -247,14 +246,88 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
                     matched, half, rc_pick, ref_arg, rc_cos);
         if (matched != half || rc_pick != ref_arg) pf_ok = false;
     }
+    } // destroy single-slot Engine (frees GPU1 persistent cooperative kernel before B=4 Engine!)
 
-    std::printf("\nSUMMARY (%s): trunk argmax=%d/%d mad=%.3e cos=%.7f | mtp argmax=%d/%d mad=%.3e cos=%.7f | spec_equiv=%s | prefill+cache=%s | chat=PASS\n",
+    // Multi-slot continuous-batching parity test (B=4 independent slots: mixed lengths spanning <dsa_topk and >dsa_topk + mixed sampling!)
+    bool batch_ok = true;
+    {
+        EngineOptions bopts = eopts;
+        bopts.n_slots = 4;
+        Engine beng(st, c, bopts);
+
+        const int B = 4;
+        const int n_steps = 12;
+        std::vector<std::vector<int32_t>> prompts(B);
+        // Slot 0: short (3 toks, dense SDSA); Slot 1: crosses dsa_topk (dsa_topk + 6 toks, sparse SDSA);
+        // Slot 2: medium (dsa_topk - 2 toks, transitions dense->sparse mid-batch!); Slot 3: sparse (dsa_topk + 15 toks)
+        const int lens[B] = {3, c.dsa_topk + 6, std::max(2, c.dsa_topk - 2), c.dsa_topk + 15};
+        for (int b = 0; b < B; ++b) {
+            prompts[b].resize((size_t)lens[b]);
+            for (int i = 0; i < lens[b]; ++i) {
+                prompts[b][i] = (int32_t)(((b * 97 + i * 31 + 7) % (c.vocab_size - 4)) + 3);
+            }
+        }
+        SampleParams sps[B];
+        sps[0].temperature = 0.0f;                                          // greedy
+        sps[1].temperature = 0.0f;                                          // greedy sparse
+        sps[2].temperature = 0.8f; sps[2].min_p = 0.05f; sps[2].seed = 123; // stochastic dense->sparse
+        sps[3].temperature = 0.9f; sps[3].min_p = 0.05f; sps[3].seed = 456; // stochastic sparse
+
+        // Reference: run each sequence solo in slot 0 using prefill_slot(0) + sequential step()
+        std::vector<std::vector<int32_t>> ref_seq(B);
+        for (int b = 0; b < B; ++b) {
+            beng.reset_slot(0);
+            beng.set_slot_sample_params(0, sps[b]);
+            int32_t tok = beng.prefill_slot(0, prompts[b].data(), (int)prompts[b].size(), false, true);
+            ref_seq[b].push_back(tok);
+            for (int s = 0; s < n_steps; ++s) {
+                tok = beng.step(tok, true);
+                ref_seq[b].push_back(tok);
+            }
+        }
+
+        // Batched: prefill all 4 slots independently, then decode all 4 simultaneously with step_batch(B=4)!
+        beng.reset();
+        int slot_ids[B] = {0, 1, 2, 3};
+        int32_t cur_toks[B];
+        std::vector<std::vector<int32_t>> got_seq(B);
+        for (int b = 0; b < B; ++b) {
+            beng.set_slot_sample_params(b, sps[b]);
+            cur_toks[b] = beng.prefill_slot(b, prompts[b].data(), (int)prompts[b].size(), b == 0, true);
+            got_seq[b].push_back(cur_toks[b]);
+        }
+        for (int s = 0; s < n_steps; ++s) {
+            int32_t picks[B];
+            beng.step_batch(slot_ids, cur_toks, B, picks);
+            for (int b = 0; b < B; ++b) {
+                cur_toks[b] = picks[b];
+                got_seq[b].push_back(picks[b]);
+            }
+        }
+        // Also verify slot 0 MTP remained valid after participating in B=4 batch!
+        bool mtp_after_batch = beng.slot_mtp_valid(0);
+        int tot_toks = B * (n_steps + 1);
+        int eq_toks  = 0;
+        int per_slot[B] = {};
+        for (int b = 0; b < B; ++b) {
+            for (size_t i = 0; i < ref_seq[b].size(); ++i) {
+                if (got_seq[b][i] == ref_seq[b][i]) { ++eq_toks; ++per_slot[b]; }
+            }
+        }
+        std::printf("  [batch B=4 mixed dense+sparse+sampling] exact_match=%d/%d (s0=%d s1=%d s2=%d s3=%d /%d) | slot0_mtp_valid=%s\n",
+                    eq_toks, tot_toks, per_slot[0], per_slot[1], per_slot[2], per_slot[3], n_steps + 1,
+                    mtp_after_batch ? "yes" : "no");
+        if (eq_toks != tot_toks || !mtp_after_batch) batch_ok = false;
+    }
+
+    std::printf("\nSUMMARY (%s): trunk argmax=%d/%d mad=%.3e cos=%.7f | mtp argmax=%d/%d mad=%.3e cos=%.7f | spec_equiv=%s | prefill+cache=%s | batch4=%s | chat=PASS\n",
                 eopts.exact_mxfp4 ? "exact_f32" : "dp4a+vnni",
                 matches, T, worst_mad, worst_cos,
                 mtp_matches, T, mtp_worst_mad, mtp_worst_cos,
                 spec_ok ? "PASS" : "FAIL",
-                pf_ok ? "PASS" : "FAIL");
-    return (matches == T && mtp_matches == T && spec_ok && pf_ok) ? 0 : 1;
+                pf_ok ? "PASS" : "FAIL",
+                batch_ok ? "PASS" : "FAIL");
+    return (matches == T && mtp_matches == T && spec_ok && pf_ok && batch_ok) ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
@@ -334,6 +407,7 @@ int main(int argc, char** argv) {
             else if (a == "--min-p")                   sp.min_p = std::stof(next());
             else if (a == "--seed")                    sp.seed = std::stoull(next());
             else if (a == "--ctx")                     eopts.max_ctx = std::stoi(next());
+            else if (a == "--slots")                   eopts.n_slots = std::stoi(next());
             else if (a == "--threads")                 eopts.cpu_threads = std::stoi(next());
             else if (a == "--max-gpu0-experts")        eopts.max_gpu0_experts = std::stoi(next());
             else if (a == "--max-gpu1-experts")        eopts.max_gpu1_experts = std::stoi(next());
@@ -352,8 +426,8 @@ int main(int argc, char** argv) {
         if (model_dir.empty()) {
             std::fprintf(stderr,
                 "Usage:\n"
-                "  mistral5 -m <model_dir> [--parity] [--dense bf16|mxfp8|q8] [--mtp-draft 0..3] [--vision] [--image <file>] [-p <prompt>] [-n <max_tokens>]\n"
-                "  mistral5 serve -m <model_dir> [--host 0.0.0.0] [--port 4850] [--ctx 32768] [--dense q8] [--mtp-draft 1] [--vision] [--idle-unload 30]\n");
+                "  mistral5 -m <model_dir> [--parity] [--dense bf16|mxfp8|q8] [--kv fp16|q8] [--mtp-draft 0..3] [--vision] [--image <file>] [-p <prompt>] [-n <max_tokens>]\n"
+                "  mistral5 serve -m <model_dir> [--host 0.0.0.0] [--port 4850] [--slots 4] [--ctx 65536] [--dense q8] [--kv q8] [--mtp-draft 1] [--vision] [--idle-unload 30]\n");
             return 1;
         }
 
