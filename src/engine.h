@@ -31,13 +31,13 @@ struct EngineOptions {
     bool      exact_mxfp4  = false; // true = exact F32-act FMA MXFP4 (for parity testing)
     bool      use_graph    = true;  // capture decode & verify passes in CUDA Graphs
     bool      kv_q8        = false; // true = block-32 Q8_0 K/V cache (1.6x smaller KV, 7-bit mantissa precision)
-    bool      kv_paged     = false; // true = GPU PureLRU hot VRAM cache + mapped DDR5 Q8 backing + FP8 idxK
+    bool      kv_paged     = false; // true = GPU PureLRU hot VRAM cache + mapped DDR5 Q8 backing + INT8 idxK
     int       kv_cache_slots = 0;   // optional per-layer PureLRU slot override (0 = auto 4x working set)
     bool      profile_prefill = false; // print per-stage prefill breakdown
     DenseMode dense_mode   = DenseMode::MXFP8; // BF16, MXFP8 (official qscale layers), or Q8 (all dense)
     int       draft_vocab  = 0;     // 0 = full 262k vocab for MTP draft head; e.g. 65536 for fast drafting
     int       io_threads   = 8;
-    double gpu0_reserve_gib = 2.2;
+    double gpu0_reserve_gib = 2.8;
     double gpu1_reserve_gib = 0.5;
     int  max_gpu0_experts   = -1;
     int  max_gpu1_experts   = -1;

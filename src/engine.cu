@@ -1825,9 +1825,13 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     const int pf_end_pos = slot_pos_[slot] + n_tokens;
     const size_t pf_idx_f16_elems = (opts_.kv_paged && pf_end_pos > c_.dsa_topk)
                                     ? (size_t)pf_end_pos * c_.dsa_head_dim : 0;
+    const size_t pf_nb_hd = (size_t)(c_.head_dim / 32);
+    const size_t pf_kv_tmp_bytes = opts_.kv_paged
+                                   ? (size_t)pf_end_pos * (2ULL * c_.head_dim * sizeof(int8_t) + 2ULL * pf_nb_hd * sizeof(__half))
+                                   : 0;
     auto calc_total_vram = [&](int ch) -> size_t {
         size_t fixed = max_w_elems * sizeof(__nv_bfloat16) + 4 * exp_stride + 32ULL * 1024 * 1024
-                     + pf_idx_f16_elems * sizeof(__half);
+                     + pf_idx_f16_elems * sizeof(__half) + pf_kv_tmp_bytes;
         size_t per_tok = (size_t)c_.dim * (sizeof(uint16_t) + 6 * sizeof(float))
                        + (size_t)c_.expert_latent * (5 * sizeof(float))
                        + (size_t)max_in * sizeof(__nv_bfloat16)
@@ -1842,7 +1846,7 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     {
         size_t free0 = 0, tot0 = 0;
         CUDA_CHECK(cudaMemGetInfo(&free0, &tot0));
-        const size_t safety = 600ULL * 1024 * 1024; // keep >=600 MiB free so Windows WDDM NEVER evicts VRAM to PCIe!
+        const size_t safety = 1200ULL * 1024 * 1024; // keep >=1.2 GiB free so Windows WDDM NEVER evicts VRAM to PCIe!
         const size_t budget = (free0 > safety) ? (free0 - safety) : (256ULL * 1024 * 1024);
         while (kChunk > 256 && calc_total_vram(kChunk) > budget) {
             kChunk = (kChunk > 1536) ? (kChunk - 256) : (kChunk - 256);
@@ -1882,6 +1886,10 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     float*            d_g0_mid     = use_tc_moe ? nullptr : pf.dalloc<float>((size_t)max_pairs * c_.expert_hidden);
     GpuQActBlock32*   d_g0_mq      = nullptr; // unused when use_tc_moe or exact_mxfp4
     __half*           d_idxk_f16_tmp = (pf_idx_f16_elems > 0) ? pf.dalloc<__half>(pf_idx_f16_elems) : nullptr;
+    int8_t*           d_pf_k_q8      = opts_.kv_paged ? pf.dalloc<int8_t>((size_t)pf_end_pos * c_.head_dim) : nullptr;
+    __half*           d_pf_k_sc      = opts_.kv_paged ? pf.dalloc<__half>((size_t)pf_end_pos * pf_nb_hd)    : nullptr;
+    int8_t*           d_pf_v_q8      = opts_.kv_paged ? pf.dalloc<int8_t>((size_t)pf_end_pos * c_.head_dim) : nullptr;
+    __half*           d_pf_v_sc      = opts_.kv_paged ? pf.dalloc<__half>((size_t)pf_end_pos * pf_nb_hd)    : nullptr;
 
     // Aliased union scratch for mutually-exclusive phases: Route / GDP / SDSA / FFN / MTP
     uint8_t* d_union = pf.dalloc<uint8_t>(calc_union_bytes(kChunk));
@@ -1945,6 +1953,8 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     cudaStream_t copy_stream = nullptr;
     cudaEvent_t  ev_dma[kGpu0Ring]  = {nullptr, nullptr, nullptr, nullptr};
     cudaEvent_t  ev_comp[kGpu0Ring] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t  ev_kv_stored = nullptr;
+    cudaEvent_t  ev_kv_dma    = nullptr;
     const bool direct_dma0 = (use_tc_moe && has_cpu_ && weights_.cpu_pool_pinned);
     if (use_tc_moe && has_cpu_) {
         for (int i = 0; i < kGpu0Ring; ++i) {
@@ -1958,18 +1968,27 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
         }
         CUDA_CHECK(cudaStreamCreate(&copy_stream));
     }
+    if (opts_.kv_paged) {
+        if (!copy_stream) CUDA_CHECK(cudaStreamCreate(&copy_stream));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_kv_stored, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_kv_dma,    cudaEventDisableTiming));
+    }
     struct StreamCleanup {
         cudaStream_t& cs;
         cudaEvent_t (&ed)[kGpu0Ring];
         cudaEvent_t (&ec)[kGpu0Ring];
+        cudaEvent_t& ek1;
+        cudaEvent_t& ek2;
         ~StreamCleanup() {
             if (cs) { cudaStreamSynchronize(cs); cudaStreamDestroy(cs); }
             for (int i = 0; i < kGpu0Ring; ++i) {
                 if (ed[i]) cudaEventDestroy(ed[i]);
                 if (ec[i]) cudaEventDestroy(ec[i]);
             }
+            if (ek1) cudaEventDestroy(ek1);
+            if (ek2) cudaEventDestroy(ek2);
         }
-    } stream_guard{copy_stream, ev_dma, ev_comp};
+    } stream_guard{copy_stream, ev_dma, ev_comp, ev_kv_stored, ev_kv_dma};
 
     // Pinned host staging (zero pageable cudaMemcpyAsync host stalls!)
     int32_t* h_topk_ids = pf.halloc<int32_t>((size_t)max_pairs);
@@ -2232,6 +2251,20 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                             paged_kv_.key_to_slot(bd.attn_idx) + (size_t)slot * opts_.max_ctx,
                             paged_kv_.slot_to_key(bd.attn_idx), paged_kv_.slot_epoch(bd.attn_idx),
                             d_pos_, c_.head_dim, c_.dsa_head_dim, stream_, T);
+                        // Stage this layer's contiguous [0..chunk_pos+T) Q8 K/V into temporary VRAM on copy_stream
+                        // IN PARALLEL with DSA scoring + top-k, so MQA prefill attention runs at full GDDR6X speed!
+                        const size_t cur_len = (size_t)(chunk_pos + T);
+                        CUDA_CHECK(cudaEventRecord(ev_kv_stored, stream_));
+                        CUDA_CHECK(cudaStreamWaitEvent(copy_stream, ev_kv_stored, 0));
+                        CUDA_CHECK(cudaMemcpyAsync(d_pf_k_q8, paged_kv_.host_k_q8(bd.attn_idx, slot),
+                                                   cur_len * c_.head_dim * sizeof(int8_t), cudaMemcpyHostToDevice, copy_stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_pf_k_sc, paged_kv_.host_k_sc(bd.attn_idx, slot),
+                                                   cur_len * pf_nb_hd * sizeof(__half), cudaMemcpyHostToDevice, copy_stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_pf_v_q8, paged_kv_.host_v_q8(bd.attn_idx, slot),
+                                                   cur_len * c_.head_dim * sizeof(int8_t), cudaMemcpyHostToDevice, copy_stream));
+                        CUDA_CHECK(cudaMemcpyAsync(d_pf_v_sc, paged_kv_.host_v_sc(bd.attn_idx, slot),
+                                                   cur_len * pf_nb_hd * sizeof(__half), cudaMemcpyHostToDevice, copy_stream));
+                        CUDA_CHECK(cudaEventRecord(ev_kv_dma, copy_stream));
                     } else if (opts_.kv_q8) {
                         const size_t nb_hd = (size_t)(c_.head_dim / 32);
                         int8_t* kq = d_k_cache_q8_ + kv_layer_idx * opts_.max_ctx * c_.head_dim;
@@ -2291,10 +2324,10 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                     // Launch 1-pass MQA attention ONCE for all T tokens -> 100% SM saturation even at 500K-1M!
                     double tav0 = sync_now();
                     if (opts_.kv_paged) {
+                        CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_kv_dma, 0));
                         launch_sdsa_attn_prefill_q8(
                             d_attn_q,
-                            paged_kv_.dev_host_k_q8(bd.attn_idx, slot), paged_kv_.dev_host_k_sc(bd.attn_idx, slot),
-                            paged_kv_.dev_host_v_q8(bd.attn_idx, slot), paged_kv_.dev_host_v_sc(bd.attn_idx, slot),
+                            d_pf_k_q8, d_pf_k_sc, d_pf_v_q8, d_pf_v_sc,
                             d_dsa_sel, chunk_pos, c_.dsa_topk, d_attn_o, c_.n_heads, c_.head_dim, T, stream_);
                     } else if (opts_.kv_q8) {
                         const size_t nb_hd = (size_t)(c_.head_dim / 32);

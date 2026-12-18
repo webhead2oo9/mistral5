@@ -362,9 +362,12 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
 
     std::unique_ptr<Engine> eng = make_engine();
     const int max_slots = eng->n_slots();
+    const bool kv_paged = eng->options().kv_paged;
     std::atomic<bool> eng_loaded{true};
     std::atomic<int>  active_count{0};
     std::atomic<int>  queued_count{0};
+    std::atomic<uint64_t> kv_lru_hits_snap{0};
+    std::atomic<uint64_t> kv_lru_misses_snap{0};
     std::atomic<bool> stop_sched{false};
 
     std::mutex sched_mtx;
@@ -436,6 +439,12 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     }
                     if (eng) {
                         try {
+                            if (eng->options().kv_paged) {
+                                uint64_t lh = 0, lm = 0;
+                                eng->get_kv_lru_stats(lh, lm);
+                                kv_lru_hits_snap.store(lh, std::memory_order_relaxed);
+                                kv_lru_misses_snap.store(lm, std::memory_order_relaxed);
+                            }
                             eng->reset_slot(sl);
                         } catch (const std::exception& ex) {
                             std::fprintf(stderr, "[server] reset_slot(%d) failed (%s); resetting engine\n", sl, ex.what());
@@ -761,6 +770,13 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             h.set("slots", (int64_t)max_slots);
             h.set("active_slots", (int64_t)active_count.load(std::memory_order_relaxed));
             h.set("queued", (int64_t)queued_count.load(std::memory_order_relaxed));
+            if (kv_paged) {
+                uint64_t lh = kv_lru_hits_snap.load(std::memory_order_relaxed);
+                uint64_t lm = kv_lru_misses_snap.load(std::memory_order_relaxed);
+                h.set("kv_lru_hits", (int64_t)lh);
+                h.set("kv_lru_misses", (int64_t)lm);
+                h.set("kv_lru_hit_pct", (lh + lm) ? (100.0 * (double)lh / (double)(lh + lm)) : 0.0);
+            }
             send_json(client, 200, "OK", h);
             return;
         }

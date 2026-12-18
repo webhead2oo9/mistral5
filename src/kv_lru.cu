@@ -36,21 +36,35 @@ __global__ void lru_probe_single_kernel(int32_t*  __restrict__ key_to_slot,
 
     const int32_t k = use_sparse ? sel_pos[(size_t)t * dsa_topk + idx] : idx;
     const uint32_t ep = *d_epoch_layer;
+    const uint32_t active = __activemask();
+    const int lane = threadIdx.x & 31;
+    const int leader = __ffs(active) - 1;
+
+    bool is_hit  = false;
+    bool is_miss = false;
     const int32_t s = key_to_slot[k];
     if (s >= 0) {
         slot_epoch[s] = ep;
-        atomicAdd((unsigned long long*)&d_stats[0], 1ULL);
-        return;
+        is_hit = true;
+    } else {
+        // Claim miss once even if multiple tokens in a T=2..4 verify pass select the same key!
+        int32_t prev = atomicCAS(&key_to_slot[k], -1, -2);
+        if (prev == -1) {
+            int32_t m = atomicAdd(d_n_misses, 1);
+            if (m < max_misses) d_miss_keys[m] = k;
+            is_miss = true;
+        } else if (prev >= 0) {
+            slot_epoch[prev] = ep;
+            is_hit = true;
+        }
     }
-    // Claim miss once even if multiple tokens in a T=2..4 verify pass select the same key!
-    int32_t prev = atomicCAS(&key_to_slot[k], -1, -2);
-    if (prev == -1) {
-        int32_t m = atomicAdd(d_n_misses, 1);
-        if (m < max_misses) d_miss_keys[m] = k;
-        atomicAdd((unsigned long long*)&d_stats[1], 1ULL);
-    } else if (prev >= 0) {
-        slot_epoch[prev] = ep;
-        atomicAdd((unsigned long long*)&d_stats[0], 1ULL);
+    const uint32_t hit_mask  = __ballot_sync(active, is_hit);
+    const uint32_t miss_mask = __ballot_sync(active, is_miss);
+    if (lane == leader) {
+        int nh = __popc(hit_mask);
+        int nm = __popc(miss_mask);
+        if (nh) atomicAdd((unsigned long long*)&d_stats[0], (unsigned long long)nh);
+        if (nm) atomicAdd((unsigned long long*)&d_stats[1], (unsigned long long)nm);
     }
 }
 
@@ -76,20 +90,34 @@ __global__ void lru_probe_batch_kernel(int32_t*  __restrict__ key_to_slot,
     const int tok_pos = use_sparse ? sel_pos[(size_t)b * dsa_topk + idx] : idx;
     const int32_t k = sl * max_ctx + tok_pos;
     const uint32_t ep = *d_epoch_layer;
+    const uint32_t active = __activemask();
+    const int lane = threadIdx.x & 31;
+    const int leader = __ffs(active) - 1;
+
+    bool is_hit  = false;
+    bool is_miss = false;
     const int32_t s = key_to_slot[k];
     if (s >= 0) {
         slot_epoch[s] = ep;
-        atomicAdd((unsigned long long*)&d_stats[0], 1ULL);
-        return;
+        is_hit = true;
+    } else {
+        int32_t prev = atomicCAS(&key_to_slot[k], -1, -2);
+        if (prev == -1) {
+            int32_t m = atomicAdd(d_n_misses, 1);
+            if (m < max_misses) d_miss_keys[m] = k;
+            is_miss = true;
+        } else if (prev >= 0) {
+            slot_epoch[prev] = ep;
+            is_hit = true;
+        }
     }
-    int32_t prev = atomicCAS(&key_to_slot[k], -1, -2);
-    if (prev == -1) {
-        int32_t m = atomicAdd(d_n_misses, 1);
-        if (m < max_misses) d_miss_keys[m] = k;
-        atomicAdd((unsigned long long*)&d_stats[1], 1ULL);
-    } else if (prev >= 0) {
-        slot_epoch[prev] = ep;
-        atomicAdd((unsigned long long*)&d_stats[0], 1ULL);
+    const uint32_t hit_mask  = __ballot_sync(active, is_hit);
+    const uint32_t miss_mask = __ballot_sync(active, is_miss);
+    if (lane == leader) {
+        int nh = __popc(hit_mask);
+        int nm = __popc(miss_mask);
+        if (nh) atomicAdd((unsigned long long*)&d_stats[0], (unsigned long long)nh);
+        if (nm) atomicAdd((unsigned long long*)&d_stats[1], (unsigned long long)nm);
     }
 }
 

@@ -16,7 +16,7 @@ if not exist "%MODEL_DIR%\params.json" (
 
 echo Starting Mistral 5 Nano (8x 256K Paged PureLRU KV: ~2.7 GiB KV VRAM, ~8.5 GiB DDR5)...
 echo Model:     %MODEL_DIR%
-echo Mode:      8 slots x 256K ctx, FP8 idxK + GPU PureLRU hot KV + pinned DDR5 Q8 backing, MTP K=1, Vision
+echo Mode:      8 slots x 256K ctx, INT8 idxK + GPU PureLRU hot KV + pinned DDR5 Q8 backing, MTP K=1, Vision
 echo Local URL: http://127.0.0.1:4850/v1
 echo.
 
