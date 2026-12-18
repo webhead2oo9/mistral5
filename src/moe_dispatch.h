@@ -7,7 +7,7 @@ namespace mistral5 {
 static constexpr int kMaxLatent    = 1024; // Nano = 768, mini = 128
 static constexpr int kMaxTopK      = 16;   // Nano = 10,  mini = 4
 static constexpr int kMaxVerifyT   = 4;    // up to K=3 drafts + 1 accepted token = 4 tokens/verify
-static constexpr int kMaxSlots     = 8;    // up to 8 concurrent continuous-batching slots
+static constexpr int kMaxSlots     = 16;   // up to 16 concurrent continuous-batching slots
 static constexpr int kMaxBatchT    = 8;    // max batched tokens in one 3-way dispatch roundtrip
 static constexpr int kMaxBatchTopK = kMaxBatchT * kMaxTopK; // 128 slots max across B tokens
 

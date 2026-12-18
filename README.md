@@ -37,7 +37,9 @@ See [BENCHMARKS.md](BENCHMARKS.md) for detailed kernel breakdowns, NIAH long-con
 - **Hybrid Attention (32 layers)**:
   - **24 × Gated Delta Product (GDP)** linear attention layers (`O(1)` decode cost at any context length) with exact FP32 recurrence + in-place `conv1d_silu`.
   - **8 × NoPE Sparse MQA + DSA Top-2048 Indexer** (`head_dim = 256`, `n_kv_heads = 1`) with FP16 multi-block warp-aggregated radix top-k and full-chunk MQA Flash-Prefill.
-  - **Selectable KV precision (`--kv fp16` / `--kv q8`)**: `11.0 MiB` (`fp16`) or `6.87 MiB` (`q8`, block-32 Q8_0 K/V + lossless FP16 `idxK`) per 1K tokens across all 9 slots (8 SDSA + 1 MTP).
+  - **Selectable KV modes (`--kv fp16` / `--kv q8` / `--kv paged`)**:
+    - `fp16` (`11.0 MiB/1K`) and `q8` (`6.87 MiB/1K`, block-32 Q8_0 K/V + lossless FP16 `idxK`) keep all KV resident in VRAM.
+    - `paged` (MFlashKV-inspired **GPU Clock-LRU**): stores full Q8_0 K/V in mapped page-locked host RAM (`4.25 GiB` per `4×256K`), keeps a hot VRAM token cache (`--kv-cache-slots N`, default `4096`/slot/layer, 100% CUDA-Graph compatible) plus compact per-token INT8 `idxK` (`130 B/tok/layer`) in VRAM, enabling **`4×256K` in `~1.4 GiB` VRAM** and up to **`16×256K` continuous-batching slots in `~5.0 GiB` VRAM** (round-robin waves of up to `B=8` active decoders).
 - **Wide Residual (3 streams)**, **native MTP 1..3-token speculative decoding** (with CUDA Graph capture + exact GDP rollback), **Tekken v15 tokenizer**, **Mistral 5 chat template** (`[THINK]` / `[/THINK]`, `[AVAILABLE_TOOLS]`, `[TOOL_CALLS]`, `[ARGS]`, `[IMG]`), and **Pixtral 30-layer Vision**.
 
 ---
@@ -92,6 +94,9 @@ Or use one of the ready-made Windows launchers:
 - `serve-nano-2x256k.bat <model_dir>` — **2 × 256K continuous-batching agents** (`3.31 GiB` Q8_0 KV, Vision enabled)
 - `serve-nano-3x256k.bat <model_dir>` — **3 × 256K continuous-batching agents** (`4.88 GiB` Q8_0 KV, Vision enabled)
 - `serve-nano-4x256k.bat <model_dir>` — **4 × 256K continuous-batching agents** (`6.45 GiB` Q8_0 KV, Vision enabled)
+- `serve-nano-4x256k-paged.bat <model_dir>` — **4 × 256K paged-LRU agents** (`~1.4 GiB` KV VRAM, `4.25 GiB` DDR5, Vision enabled)
+- `serve-nano-8x256k-paged.bat <model_dir>` — **8 × 256K paged-LRU agents** (`~2.7 GiB` KV VRAM, `8.50 GiB` DDR5, Vision enabled)
+- `serve-nano-16x256k-paged.bat <model_dir>` — **16 × 256K paged-LRU agents** (`~5.0 GiB` KV VRAM, `17.0 GiB` DDR5, Vision enabled)
 
 ### 3. Query via OpenAI API
 ```bash
@@ -119,6 +124,7 @@ You can verify exact numerical parity against an independent FP32 Python referen
 python tools/mini_oracle.py
 .\build\mistral5.exe -m .\data\mini_ckpt --parity --exact-mxfp4
 .\build\mistral5.exe -m .\data\mini_ckpt --parity --exact-mxfp4 --kv q8
+.\build\mistral5.exe -m .\data\mini_ckpt --parity --exact-mxfp4 --kv paged
 ```
 
 ---

@@ -376,6 +376,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
         std::vector<std::shared_ptr<BatchJob>> slots((size_t)max_slots);
         clock_t_::time_point last_used = clock_t_::now();
         int step_counter = 0;
+        int rr_cursor = 0;
 
         auto ensure_engine = [&]() -> Engine& {
             if (!eng) {
@@ -625,11 +626,12 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 }
             }
 
-            // 6. Decode step across all DECODING slots in ONE batched pass (or solo MTP K=1 on slot 0!)
+            // 6. Decode step across up to kMaxBatchT DECODING slots (round-robin across up to 16 live slots!)
             int dec_slots[kMaxBatchT];
             int32_t dec_toks[kMaxBatchT];
             int B = 0;
-            for (int sl = 0; sl < max_slots; ++sl) {
+            for (int i = 0; i < max_slots && B < kMaxBatchT; ++i) {
+                int sl = (rr_cursor + i) % max_slots;
                 if (slots[sl] && slots[sl]->state == BatchJob::DECODING &&
                     !slots[sl]->cancelled.load(std::memory_order_relaxed)) {
                     dec_slots[B] = sl;
@@ -637,6 +639,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     ++B;
                 }
             }
+            if (B > 0) rr_cursor = (dec_slots[B - 1] + 1) % max_slots;
 
             if (B > 0) {
                 try {

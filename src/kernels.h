@@ -135,6 +135,53 @@ void launch_sdsa_attn_decode_q8(const float* q,
                                 float* attn_out, float* split_buf, int n_heads, int head_dim,
                                 cudaStream_t s, int T = 1);
 
+// Paged Sparse KV (PureLRU VRAM hot cache + mapped DDR5 Q8 backing + Q8 int8 idxK)
+void launch_kv_store_q8_fp8idx(const float* k, const float* v, const float* idx_k,
+                               int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+                               uint8_t* idx_k_fp8, __half* idx_k_sc,
+                               int32_t* key_to_slot_sl, int32_t* slot_to_key, uint32_t* slot_epoch,
+                               const int32_t* d_pos, int head_dim, int dsa_head_dim,
+                               cudaStream_t s, int T = 1);
+void launch_kv_store_q8_fp8idx_batch(const float* k, const float* v, const float* idx_k,
+                                     int8_t* k_q8_base, __half* k_sc_base,
+                                     int8_t* v_q8_base, __half* v_sc_base,
+                                     uint8_t* idx_k_fp8_base, __half* idx_k_sc_base,
+                                     int32_t* key_to_slot, int32_t* slot_to_key, uint32_t* slot_epoch,
+                                     int max_ctx,
+                                     size_t slot_kv_stride, size_t slot_sc_stride,
+                                     size_t slot_idx_stride, size_t slot_idx_sc_stride,
+                                     const int32_t* d_slots, const int32_t* d_pos_batch,
+                                     int head_dim, int dsa_head_dim, int B, cudaStream_t s);
+void launch_dsa_score_fp8(const float* qi, const float* wi_raw,
+                          const uint8_t* idx_k_fp8, const __half* idx_k_sc,
+                          float* scores, const int32_t* d_pos, int max_n_keys,
+                          int dsa_heads, int dsa_head_dim, cudaStream_t s, int T = 1);
+void launch_dsa_score_fp8_batch(const float* qi, const float* wi_raw,
+                                const uint8_t* idx_k_fp8_base, const __half* idx_k_sc_base,
+                                size_t slot_idx_stride, size_t slot_idx_sc_stride,
+                                float* scores,
+                                const int32_t* d_slots, const int32_t* d_pos_batch,
+                                int max_n_keys, int topk,
+                                int dsa_heads, int dsa_head_dim, int B, cudaStream_t s);
+void launch_dequant_idxk_fp8_to_f16(const uint8_t* idx_k_fp8, const __half* idx_k_sc,
+                                    __half* out_f16, int n_keys, int dsa_head_dim, cudaStream_t s);
+void launch_sdsa_attn_decode_paged_q8(const float* q,
+                                      const int8_t* lru_k_q8, const __half* lru_k_sc,
+                                      const int8_t* lru_v_q8, const __half* lru_v_sc,
+                                      const int32_t* key_to_slot,
+                                      const int32_t* sel_pos, const int32_t* d_pos, int dsa_topk,
+                                      float* attn_out, float* split_buf, int n_heads, int head_dim,
+                                      cudaStream_t s, int T = 1);
+void launch_sdsa_attn_decode_paged_q8_batch(const float* q,
+                                            const int8_t* lru_k_q8, const __half* lru_k_sc,
+                                            const int8_t* lru_v_q8, const __half* lru_v_sc,
+                                            const int32_t* key_to_slot, int max_ctx,
+                                            const int32_t* sel_pos,
+                                            const int32_t* d_slots, const int32_t* d_pos_batch,
+                                            int dsa_topk,
+                                            float* attn_out, float* split_buf,
+                                            int n_heads, int head_dim, int B, cudaStream_t s);
+
 // 3-Way Parallel Latent Shortcut MoE (supports T=1..4 in ONE roundtrip per layer!)
 void launch_moe_route_and_dispatch(
     const float* d_logits, const float* d_biases, const float* d_latent,

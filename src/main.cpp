@@ -357,10 +357,65 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
         std::printf("  [batch B=4 mixed dense+sparse+sampling] exact_match=%d/%d (s0=%d s1=%d s2=%d s3=%d /%d) | slot0_mtp_valid=%s\n",
                     eq_toks, tot_toks, per_slot[0], per_slot[1], per_slot[2], per_slot[3], n_steps + 1,
                     mtp_after_batch ? "yes" : "no");
+        if (bopts.kv_paged) {
+            uint64_t lh = 0, lm = 0;
+            beng.get_kv_lru_stats(lh, lm);
+            double rate = (lh + lm) ? (100.0 * (double)lh / (double)(lh + lm)) : 0.0;
+            std::printf("  [kv_lru batch4] hits=%llu misses=%llu (hit_rate=%.1f%%)\n",
+                        (unsigned long long)lh, (unsigned long long)lm, rate);
+        }
         if (eq_toks != tot_toks || !mtp_after_batch) batch_ok = false;
+
+        // Also test 16-slot paged KV with 12 live sequences decoded across multi-wave B=8 + B=4 batches!
+        if (bopts.kv_paged) {
+            EngineOptions s16opts = eopts;
+            s16opts.n_slots = kMaxSlots; // 16 slots
+            Engine s16eng(st, c, s16opts);
+            constexpr int N12 = 12;
+            constexpr int kSteps12 = 6;
+            std::vector<std::vector<int32_t>> p12(N12), r12(N12), g12(N12);
+            SampleParams sp12; sp12.temperature = 0.0f;
+            for (int i = 0; i < N12; ++i) {
+                int len = (i % 3 == 0) ? 3 : (c.dsa_topk + 4 + i);
+                p12[i].resize((size_t)len);
+                for (int j = 0; j < len; ++j) p12[i][j] = (int32_t)(((i * 53 + j * 19 + 11) % (c.vocab_size - 4)) + 3);
+                s16eng.reset_slot(0);
+                s16eng.set_slot_sample_params(0, sp12);
+                int32_t tk = s16eng.prefill_slot(0, p12[i].data(), len, false, true);
+                r12[i].push_back(tk);
+                for (int s = 0; s < kSteps12; ++s) { tk = s16eng.step(tk, true); r12[i].push_back(tk); }
+            }
+            s16eng.reset();
+            int32_t cur12[N12];
+            for (int i = 0; i < N12; ++i) {
+                s16eng.set_slot_sample_params(i, sp12);
+                cur12[i] = s16eng.prefill_slot(i, p12[i].data(), (int)p12[i].size(), false, true);
+                g12[i].push_back(cur12[i]);
+            }
+            int wave1[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            int wave2[4] = {8, 9, 10, 11};
+            for (int s = 0; s < kSteps12; ++s) {
+                int32_t pk1[8], pk2[4];
+                s16eng.step_batch(wave1, cur12, 8, pk1);
+                s16eng.step_batch(wave2, cur12 + 8, 4, pk2);
+                for (int i = 0; i < 8; ++i) { cur12[i] = pk1[i]; g12[i].push_back(pk1[i]); }
+                for (int i = 0; i < 4; ++i) { cur12[8 + i] = pk2[i]; g12[8 + i].push_back(pk2[i]); }
+            }
+            int eq12 = 0, tot12 = N12 * (kSteps12 + 1);
+            for (int i = 0; i < N12; ++i) {
+                for (size_t j = 0; j < r12[i].size(); ++j) if (g12[i][j] == r12[i][j]) ++eq12;
+            }
+            uint64_t h16 = 0, m16 = 0;
+            s16eng.get_kv_lru_stats(h16, m16);
+            std::printf("  [paged 16-slot 12x multi-wave B=8+B=4] exact_match=%d/%d | kv_lru hits=%llu misses=%llu (%.1f%%)\n",
+                        eq12, tot12, (unsigned long long)h16, (unsigned long long)m16,
+                        (h16 + m16) ? (100.0 * (double)h16 / (double)(h16 + m16)) : 0.0);
+            if (eq12 != tot12) batch_ok = false;
+        }
     }
 
-    const double min_cos     = eopts.exact_mxfp4 ? (eopts.kv_q8 ? 0.9999 : 0.99999) : 0.985;
+    const bool   is_q8_kv    = eopts.kv_q8 || eopts.kv_paged;
+    const double min_cos     = eopts.exact_mxfp4 ? (is_q8_kv ? 0.9999 : 0.99999) : 0.985;
     const double min_blk_cos = eopts.exact_mxfp4 ? min_cos : 0.999;
     const int    min_matches = eopts.exact_mxfp4 ? T : std::max(1, T - 1);
     const bool   num_ok      = all_finite && (worst_cos >= min_cos) && (mtp_worst_cos >= min_cos) && (worst_blk_cos >= min_blk_cos);
@@ -438,10 +493,17 @@ int main(int argc, char** argv) {
             }
             else if (a == "--kv") {
                 std::string km = next();
-                if (km == "fp16" || km == "f16")      eopts.kv_q8 = false;
-                else if (km == "q8" || km == "q8_0")  eopts.kv_q8 = true;
-                else throw std::runtime_error("unknown --kv mode: " + km + " (expected fp16 or q8)");
+                if (km == "fp16" || km == "f16") {
+                    eopts.kv_q8 = false; eopts.kv_paged = false;
+                } else if (km == "q8" || km == "q8_0") {
+                    eopts.kv_q8 = true; eopts.kv_paged = false;
+                } else if (km == "paged" || km == "lru") {
+                    eopts.kv_q8 = true; eopts.kv_paged = true;
+                } else {
+                    throw std::runtime_error("unknown --kv mode: " + km + " (expected fp16, q8, or paged)");
+                }
             }
+            else if (a == "--kv-cache-slots")          eopts.kv_cache_slots = std::stoi(next());
             else if (a == "--no-gpu1")                 eopts.use_gpu1 = false;
             else if (a == "--no-mtp")                  eopts.load_mtp = false;
             else if (a == "--mtp-draft")               mtp_draft = std::stoi(next());

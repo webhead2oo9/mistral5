@@ -5,6 +5,7 @@
 #include "cuda_util.h"
 #include "gpu1_worker.h"
 #include "kernels.h"
+#include "kv_lru.h"
 #include "moe_dispatch.h"
 #include "mxfp4_dev.cuh"
 #include "sample.h"
@@ -30,6 +31,8 @@ struct EngineOptions {
     bool      exact_mxfp4  = false; // true = exact F32-act FMA MXFP4 (for parity testing)
     bool      use_graph    = true;  // capture decode & verify passes in CUDA Graphs
     bool      kv_q8        = false; // true = block-32 Q8_0 K/V cache (1.6x smaller KV, 7-bit mantissa precision)
+    bool      kv_paged     = false; // true = GPU PureLRU hot VRAM cache + mapped DDR5 Q8 backing + FP8 idxK
+    int       kv_cache_slots = 0;   // optional per-layer PureLRU slot override (0 = auto 4x working set)
     bool      profile_prefill = false; // print per-stage prefill breakdown
     DenseMode dense_mode   = DenseMode::MXFP8; // BF16, MXFP8 (official qscale layers), or Q8 (all dense)
     int       draft_vocab  = 0;     // 0 = full 262k vocab for MTP draft head; e.g. 65536 for fast drafting
@@ -116,6 +119,8 @@ public:
     int rebalance_expert_cache(int max_swaps_per_layer = 8, float min_gain = 0.5f);
     void reset_hit_stats();
     void get_hit_stats(uint64_t& gpu0_hits, uint64_t& gpu1_hits, uint64_t& cpu_hits);
+    void get_kv_lru_stats(uint64_t& hits, uint64_t& misses) const { paged_kv_.get_stats(hits, misses); }
+    void reset_kv_lru_stats() { paged_kv_.reset_stats(); }
     void profile_step(int32_t token_id);
     // Diagnostic: test MTP acceptance on a token sequence & time verify_T for T=1..4
     void diag_mtp(const std::vector<int32_t>& prompt_ids, int n_gen);
@@ -186,7 +191,9 @@ private:
         std::vector<uint16_t> k_sc_q8;    // [(c_.n_attn + has_mtp) * pos * (head_dim/32)]
         std::vector<int8_t>   v_cache_q8; // [(c_.n_attn + has_mtp) * pos * head_dim] (Q8 mode)
         std::vector<uint16_t> v_sc_q8;    // [(c_.n_attn + has_mtp) * pos * (head_dim/32)]
-        std::vector<uint16_t> idxk_cache; // [(c_.n_attn + has_mtp) * pos * dsa_head_dim]
+        std::vector<uint16_t> idxk_cache; // [(c_.n_attn + has_mtp) * pos * dsa_head_dim] (FP16 / MTP)
+        std::vector<uint8_t>  idxk_fp8;   // [c_.n_attn * pos * dsa_head_dim] (paged mode)
+        std::vector<uint16_t> idxk_sc;    // [c_.n_attn * pos] (paged mode)
         std::vector<float>   h_final;     // [dim]
     };
     std::deque<PrefixSnapshot> prefix_cache_;
@@ -261,6 +268,10 @@ private:
     int8_t* d_v_cache_q8_ = nullptr;
     __half* d_v_sc_q8_    = nullptr;
     __half* d_idxk_cache_ = nullptr;
+    // Paged sparse KV mode: FP8 E4M3 idxK [n_attn, n_slots, max_ctx, dsa_head_dim] + GPU PureLRU Q8 K/V
+    uint8_t*   d_idxk_fp8_ = nullptr;
+    __half*    d_idxk_sc_  = nullptr;
+    PagedKvLru paged_kv_;
     int     n_attn_slots_ = 0; // total attention layer KV buffers = n_slots * c_.n_attn + (mtp?1:0)
     int     mtp_kv_idx_   = 0; // = n_slots * c_.n_attn
 

@@ -38,11 +38,24 @@ Engine::Engine(const SafetensorsSet& st, const Mistral5Config& c, const EngineOp
     mtp_kv_idx_   = n_slots_ * c_.n_attn;
     n_attn_slots_ = mtp_kv_idx_ + (has_mtp_file ? 1 : 0);
     const int nb_hd = c_.head_dim / 32;
-    size_t kv_bytes = opts_.kv_q8
-        ? (size_t)n_attn_slots_ * opts_.max_ctx *
-              (2ULL * c_.head_dim * sizeof(int8_t) + 2ULL * nb_hd * sizeof(__half) + c_.dsa_head_dim * sizeof(__half))
-        : (size_t)n_attn_slots_ * opts_.max_ctx *
-              (2ULL * c_.head_dim + c_.dsa_head_dim) * sizeof(__half);
+    size_t kv_bytes = 0;
+    if (opts_.kv_paged) {
+        // Trunk: FP8 E4M3 idxK + per-token FP16 scale + PureLRU hot VRAM K/V cache
+        size_t trunk_idx_b = (size_t)n_slots_ * c_.n_attn * opts_.max_ctx *
+                             ((size_t)c_.dsa_head_dim * sizeof(uint8_t) + sizeof(__half));
+        size_t lru_b       = PagedKvLru::estimate_vram_bytes(c_.n_attn, n_slots_, opts_.max_ctx,
+                                                             c_.head_dim, c_.dsa_topk, kMaxBatchT, opts_.kv_cache_slots);
+        size_t mtp_b       = has_mtp_file
+            ? (size_t)opts_.max_ctx * (2ULL * c_.head_dim * sizeof(int8_t) + 2ULL * nb_hd * sizeof(__half) + c_.dsa_head_dim * sizeof(__half))
+            : 0;
+        kv_bytes = trunk_idx_b + lru_b + mtp_b;
+    } else if (opts_.kv_q8) {
+        kv_bytes = (size_t)n_attn_slots_ * opts_.max_ctx *
+                   (2ULL * c_.head_dim * sizeof(int8_t) + 2ULL * nb_hd * sizeof(__half) + c_.dsa_head_dim * sizeof(__half));
+    } else {
+        kv_bytes = (size_t)n_attn_slots_ * opts_.max_ctx *
+                   (2ULL * c_.head_dim + c_.dsa_head_dim) * sizeof(__half);
+    }
     size_t gdp_one_bytes = (size_t)c_.n_gdp *
                            ((size_t)c_.gdp_v_heads * c_.gdp_qk_dim * c_.gdp_v_dim +
                             (size_t)(c_.gdp_conv_kernel - 1) * (c_.gdp_qk_total() * (1 + c_.gdp_num_hh) + c_.gdp_v_total() * c_.gdp_num_hh)) *
@@ -90,16 +103,33 @@ Engine::Engine(const SafetensorsSet& st, const Mistral5Config& c, const EngineOp
         d_gdp_vhist_snap_ = alloc_gpu0<float>((size_t)n_snap * vh_tot);
     }
     if (n_attn_slots_ > 0) {
-        if (opts_.kv_q8) {
+        if (opts_.kv_paged) {
+            if (c_.n_attn > 0) {
+                paged_kv_.init(c_.n_attn, n_slots_, opts_.max_ctx, c_.head_dim, c_.dsa_topk,
+                               kMaxBatchT, opts_.kv_cache_slots);
+                const size_t total_idx_toks = (size_t)c_.n_attn * n_slots_ * opts_.max_ctx;
+                d_idxk_fp8_ = alloc_gpu0<uint8_t>(total_idx_toks * c_.dsa_head_dim);
+                d_idxk_sc_  = alloc_gpu0<__half>(total_idx_toks);
+            }
+            // Keep MTP's single SDSA slice (offset 0) directly in VRAM Q8 + FP16 idxK for fast solo drafting
+            if (has_mtp_file) {
+                d_k_cache_q8_ = alloc_gpu0<int8_t>((size_t)opts_.max_ctx * c_.head_dim);
+                d_k_sc_q8_    = alloc_gpu0<__half>((size_t)opts_.max_ctx * nb_hd);
+                d_v_cache_q8_ = alloc_gpu0<int8_t>((size_t)opts_.max_ctx * c_.head_dim);
+                d_v_sc_q8_    = alloc_gpu0<__half>((size_t)opts_.max_ctx * nb_hd);
+                d_idxk_cache_ = alloc_gpu0<__half>((size_t)opts_.max_ctx * c_.dsa_head_dim);
+            }
+        } else if (opts_.kv_q8) {
             d_k_cache_q8_ = alloc_gpu0<int8_t>((size_t)n_attn_slots_ * opts_.max_ctx * c_.head_dim);
             d_k_sc_q8_    = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * nb_hd);
             d_v_cache_q8_ = alloc_gpu0<int8_t>((size_t)n_attn_slots_ * opts_.max_ctx * c_.head_dim);
             d_v_sc_q8_    = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * nb_hd);
+            d_idxk_cache_ = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * c_.dsa_head_dim);
         } else {
             d_k_cache_    = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * c_.head_dim);
             d_v_cache_    = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * c_.head_dim);
+            d_idxk_cache_ = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * c_.dsa_head_dim);
         }
-        d_idxk_cache_ = alloc_gpu0<__half>((size_t)n_attn_slots_ * opts_.max_ctx * c_.dsa_head_dim);
     }
 
     // Scratch buffers sized for kMaxBatchT (1..8)
@@ -213,9 +243,16 @@ Engine::Engine(const SafetensorsSet& st, const Mistral5Config& c, const EngineOp
     size_t free0_after = 0, tot0_after = 0;
     CUDA_CHECK(cudaSetDevice(0));
     CUDA_CHECK(cudaMemGetInfo(&free0_after, &tot0_after));
-    std::printf("[engine] GPU0 VRAM free after init: %.2f / %.2f GiB (slots=%d, ctx=%d, kv=%s, kv_vram=%.2f GiB)\n",
-                free0_after / (1024.0 * 1024.0 * 1024.0), tot0_after / (1024.0 * 1024.0 * 1024.0),
-                n_slots_, opts_.max_ctx, opts_.kv_q8 ? "q8" : "fp16", kv_bytes / kGiB);
+    if (opts_.kv_paged) {
+        std::printf("[engine] GPU0 VRAM free after init: %.2f / %.2f GiB (slots=%d, ctx=%d, kv=paged[lru=%d/layer, vram=%.2f GiB, ddr5=%.2f GiB])\n",
+                    free0_after / kGiB, tot0_after / kGiB,
+                    n_slots_, opts_.max_ctx, paged_kv_.lru_cap(),
+                    kv_bytes / kGiB, paged_kv_.host_bytes() / kGiB);
+    } else {
+        std::printf("[engine] GPU0 VRAM free after init: %.2f / %.2f GiB (slots=%d, ctx=%d, kv=%s, kv_vram=%.2f GiB)\n",
+                    free0_after / kGiB, tot0_after / kGiB,
+                    n_slots_, opts_.max_ctx, opts_.kv_q8 ? "q8" : "fp16", kv_bytes / kGiB);
+    }
     } catch (...) {
         cleanup();
         throw;
@@ -317,6 +354,7 @@ void Engine::cleanup() noexcept {
     }
     for (void* p : gpu0_bufs_) cudaFree(p);
     gpu0_bufs_.clear();
+    paged_kv_.free_all();
     if (h_slot_)       { cudaFreeHost((void*)h_slot_);       h_slot_       = nullptr; }
     if (h_emb_stage_)  { cudaFreeHost((void*)h_emb_stage_);  h_emb_stage_  = nullptr; }
     if (h_pos_stage_)  { cudaFreeHost((void*)h_pos_stage_);  h_pos_stage_  = nullptr; }
@@ -338,6 +376,7 @@ void Engine::reset() {
         CUDA_CHECK(cudaMemsetAsync(d_gdp_khist_, 0, (size_t)n_slots_ * gdp_kh_slot_stride_ * sizeof(float), stream_));
         CUDA_CHECK(cudaMemsetAsync(d_gdp_vhist_, 0, (size_t)n_slots_ * gdp_vh_slot_stride_ * sizeof(float), stream_));
     }
+    if (opts_.kv_paged) paged_kv_.invalidate_all(stream_);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
@@ -356,6 +395,7 @@ void Engine::reset_slot(int slot) {
         CUDA_CHECK(cudaMemsetAsync(d_gdp_khist_ + (size_t)slot * gdp_kh_slot_stride_, 0, gdp_kh_slot_stride_ * sizeof(float), stream_));
         CUDA_CHECK(cudaMemsetAsync(d_gdp_vhist_ + (size_t)slot * gdp_vh_slot_stride_, 0, gdp_vh_slot_stride_ * sizeof(float), stream_));
     }
+    if (opts_.kv_paged) paged_kv_.invalidate_slot(slot, stream_);
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
@@ -470,18 +510,52 @@ void Engine::run_sdsa_block(const BlockWeights& bw, int attn_slot, const int32_t
     launch_layernorm(d_idx_k_raw_, bw.idx_k_norm_w, bw.idx_k_norm_b, d_idx_k_,
                      c_.dsa_head_dim, c_.dsa_norm_eps, stream_, T);
 
-    __half* ic = d_idxk_cache_ + (size_t)attn_slot * opts_.max_ctx * c_.dsa_head_dim;
-    if (opts_.kv_q8) {
+    const bool is_paged_trunk = (opts_.kv_paged && attn_slot != mtp_kv_idx_);
+    if (is_paged_trunk) {
+        const int layer = attn_slot; // slot 0: attn_slot == bd.attn_idx
+        const size_t idx_base = (size_t)layer * n_slots_ * opts_.max_ctx;
+        uint8_t* ic_fp8 = d_idxk_fp8_ + idx_base * c_.dsa_head_dim;
+        __half*  ic_sc  = d_idxk_sc_  + idx_base;
+        launch_kv_store_q8_fp8idx(d_attn_k_, d_attn_v_, d_idx_k_,
+                                  paged_kv_.dev_host_k_q8(layer, 0), paged_kv_.dev_host_k_sc(layer, 0),
+                                  paged_kv_.dev_host_v_q8(layer, 0), paged_kv_.dev_host_v_sc(layer, 0),
+                                  ic_fp8, ic_sc,
+                                  paged_kv_.key_to_slot(layer), paged_kv_.slot_to_key(layer), paged_kv_.slot_epoch(layer),
+                                  d_pos, c_.head_dim, c_.dsa_head_dim, stream_, T);
+        if (sparse_mode) {
+            launch_layernorm(d_x, bw.idx_q_norm_w, bw.idx_q_norm_b, d_idx_qin_,
+                             c_.dim, c_.dsa_norm_eps, stream_, T);
+            launch_bf16_matvec_T(bw.idx_wq_b, d_idx_qin_, d_idx_q_, T, stream_, d_dense_xq_);
+            launch_bf16_matvec_T(bw.idx_weights, d_x, d_idx_w_, T, stream_, d_dense_xq_);
+            launch_dsa_score_fp8(d_idx_q_, d_idx_w_, ic_fp8, ic_sc, d_dsa_scores_,
+                                 d_pos, opts_.max_ctx, c_.dsa_n_heads, c_.dsa_head_dim, stream_, T);
+            launch_dsa_topk(d_dsa_scores_, d_dsa_sel_, d_pos, opts_.max_ctx, c_.dsa_topk, stream_, T);
+        }
+        paged_kv_.access_and_fill_single(layer, d_dsa_sel_, d_pos, c_.dsa_topk, T, stream_);
+        launch_sdsa_attn_decode_paged_q8(d_attn_q_,
+                                         paged_kv_.lru_k_q8(layer), paged_kv_.lru_k_sc(layer),
+                                         paged_kv_.lru_v_q8(layer), paged_kv_.lru_v_sc(layer),
+                                         paged_kv_.key_to_slot(layer),
+                                         d_dsa_sel_, d_pos, c_.dsa_topk,
+                                         d_attn_o_, d_attn_split_, c_.n_heads, c_.head_dim, stream_, T);
+        launch_bf16_matvec_T(bw.wo, d_attn_o_, d_out, T, stream_, d_dense_xq_);
+        return;
+    }
+
+    const size_t kv_idx = (opts_.kv_paged && attn_slot == mtp_kv_idx_) ? 0 : (size_t)attn_slot;
+    const bool use_q8   = opts_.kv_q8 || opts_.kv_paged;
+    __half* ic = d_idxk_cache_ + kv_idx * opts_.max_ctx * c_.dsa_head_dim;
+    if (use_q8) {
         const size_t nb_hd = (size_t)(c_.head_dim / 32);
-        int8_t* kq = d_k_cache_q8_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        __half* ks = d_k_sc_q8_    + (size_t)attn_slot * opts_.max_ctx * nb_hd;
-        int8_t* vq = d_v_cache_q8_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        __half* vs = d_v_sc_q8_    + (size_t)attn_slot * opts_.max_ctx * nb_hd;
+        int8_t* kq = d_k_cache_q8_ + kv_idx * opts_.max_ctx * c_.head_dim;
+        __half* ks = d_k_sc_q8_    + kv_idx * opts_.max_ctx * nb_hd;
+        int8_t* vq = d_v_cache_q8_ + kv_idx * opts_.max_ctx * c_.head_dim;
+        __half* vs = d_v_sc_q8_    + kv_idx * opts_.max_ctx * nb_hd;
         launch_kv_store_q8(d_attn_k_, d_attn_v_, d_idx_k_, kq, ks, vq, vs, ic,
                            d_pos, c_.head_dim, c_.dsa_head_dim, stream_, T);
     } else {
-        __half* kc = d_k_cache_    + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        __half* vc = d_v_cache_    + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
+        __half* kc = d_k_cache_    + kv_idx * opts_.max_ctx * c_.head_dim;
+        __half* vc = d_v_cache_    + kv_idx * opts_.max_ctx * c_.head_dim;
         launch_kv_store_f16(d_attn_k_, d_attn_v_, d_idx_k_, kc, vc, ic,
                             d_pos, c_.head_dim, c_.dsa_head_dim, stream_, T);
     }
@@ -496,18 +570,18 @@ void Engine::run_sdsa_block(const BlockWeights& bw, int attn_slot, const int32_t
         launch_dsa_topk(d_dsa_scores_, d_dsa_sel_, d_pos, opts_.max_ctx, c_.dsa_topk, stream_, T);
     }
 
-    if (opts_.kv_q8) {
+    if (use_q8) {
         const size_t nb_hd = (size_t)(c_.head_dim / 32);
-        const int8_t* kq = d_k_cache_q8_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        const __half* ks = d_k_sc_q8_    + (size_t)attn_slot * opts_.max_ctx * nb_hd;
-        const int8_t* vq = d_v_cache_q8_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        const __half* vs = d_v_sc_q8_    + (size_t)attn_slot * opts_.max_ctx * nb_hd;
+        const int8_t* kq = d_k_cache_q8_ + kv_idx * opts_.max_ctx * c_.head_dim;
+        const __half* ks = d_k_sc_q8_    + kv_idx * opts_.max_ctx * nb_hd;
+        const int8_t* vq = d_v_cache_q8_ + kv_idx * opts_.max_ctx * c_.head_dim;
+        const __half* vs = d_v_sc_q8_    + kv_idx * opts_.max_ctx * nb_hd;
         launch_sdsa_attn_decode_q8(d_attn_q_, kq, ks, vq, vs, d_dsa_sel_,
                                    d_pos, c_.dsa_topk,
                                    d_attn_o_, d_attn_split_, c_.n_heads, c_.head_dim, stream_, T);
     } else {
-        const __half* kc = d_k_cache_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        const __half* vc = d_v_cache_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
+        const __half* kc = d_k_cache_ + kv_idx * opts_.max_ctx * c_.head_dim;
+        const __half* vc = d_v_cache_ + kv_idx * opts_.max_ctx * c_.head_dim;
         launch_sdsa_attn_decode(d_attn_q_, kc, vc, d_dsa_sel_,
                                 d_pos, c_.dsa_topk,
                                 d_attn_o_, d_attn_split_, c_.n_heads, c_.head_dim, stream_, T);
@@ -574,6 +648,46 @@ void Engine::run_sdsa_block_batch(const BlockWeights& bw, int attn_idx, bool any
     launch_bf16_matvec_T(bw.idx_wk, d_x, d_idx_k_raw_, B, stream_, d_dense_xq_, true);
     launch_layernorm(d_idx_k_raw_, bw.idx_k_norm_w, bw.idx_k_norm_b, d_idx_k_,
                      c_.dsa_head_dim, c_.dsa_norm_eps, stream_, B);
+
+    if (opts_.kv_paged) {
+        const int layer = attn_idx;
+        const size_t idx_layer_off = (size_t)layer * n_slots_ * opts_.max_ctx;
+        uint8_t* ic_fp8_base = d_idxk_fp8_ + idx_layer_off * c_.dsa_head_dim;
+        __half*  ic_sc_base  = d_idxk_sc_  + idx_layer_off;
+        const size_t slot_idx_stride    = (size_t)opts_.max_ctx * c_.dsa_head_dim;
+        const size_t slot_idx_sc_stride = (size_t)opts_.max_ctx;
+        launch_kv_store_q8_fp8idx_batch(
+            d_attn_k_, d_attn_v_, d_idx_k_,
+            paged_kv_.dev_host_k_q8(layer, 0), paged_kv_.dev_host_k_sc(layer, 0),
+            paged_kv_.dev_host_v_q8(layer, 0), paged_kv_.dev_host_v_sc(layer, 0),
+            ic_fp8_base, ic_sc_base,
+            paged_kv_.key_to_slot(layer), paged_kv_.slot_to_key(layer), paged_kv_.slot_epoch(layer),
+            opts_.max_ctx,
+            paged_kv_.host_slot_kv_stride(), paged_kv_.host_slot_sc_stride(),
+            slot_idx_stride, slot_idx_sc_stride,
+            d_batch_slots_, d_batch_pos_, c_.head_dim, c_.dsa_head_dim, B, stream_);
+        if (any_sparse) {
+            launch_layernorm(d_x, bw.idx_q_norm_w, bw.idx_q_norm_b, d_idx_qin_,
+                             c_.dim, c_.dsa_norm_eps, stream_, B);
+            launch_bf16_matvec_T(bw.idx_wq_b, d_idx_qin_, d_idx_q_, B, stream_, d_dense_xq_);
+            launch_bf16_matvec_T(bw.idx_weights, d_x, d_idx_w_, B, stream_, d_dense_xq_);
+            launch_dsa_score_fp8_batch(d_idx_q_, d_idx_w_, ic_fp8_base, ic_sc_base,
+                                       slot_idx_stride, slot_idx_sc_stride,
+                                       d_dsa_scores_, d_batch_slots_, d_batch_pos_,
+                                       max_n_keys, c_.dsa_topk, c_.dsa_n_heads, c_.dsa_head_dim, B, stream_);
+            launch_dsa_topk_batch(d_dsa_scores_, d_dsa_sel_, d_batch_pos_, max_n_keys, c_.dsa_topk, B, stream_);
+        }
+        paged_kv_.access_and_fill_batch(layer, d_dsa_sel_, d_batch_slots_, d_batch_pos_, c_.dsa_topk, B, stream_);
+        launch_sdsa_attn_decode_paged_q8_batch(
+            d_attn_q_,
+            paged_kv_.lru_k_q8(layer), paged_kv_.lru_k_sc(layer),
+            paged_kv_.lru_v_q8(layer), paged_kv_.lru_v_sc(layer),
+            paged_kv_.key_to_slot(layer), opts_.max_ctx,
+            d_dsa_sel_, d_batch_slots_, d_batch_pos_, c_.dsa_topk,
+            d_attn_o_, d_attn_split_, c_.n_heads, c_.head_dim, B, stream_);
+        launch_bf16_matvec_T(bw.wo, d_attn_o_, d_out, B, stream_, d_dense_xq_);
+        return;
+    }
 
     const size_t slot_kv_stride  = (size_t)c_.n_attn * opts_.max_ctx * c_.head_dim;
     const size_t slot_idx_stride = (size_t)c_.n_attn * opts_.max_ctx * c_.dsa_head_dim;
@@ -854,19 +968,19 @@ void Engine::enqueue_mtp_kv_only(int T) {
     launch_layernorm(d_idx_k_raw_, mb.idx_k_norm_w, mb.idx_k_norm_b, d_idx_k_,
                      c_.dsa_head_dim, c_.dsa_norm_eps, stream_, T);
 
-    const int attn_slot = mtp_kv_idx_;
-    __half* ic = d_idxk_cache_ + (size_t)attn_slot * opts_.max_ctx * c_.dsa_head_dim;
-    if (opts_.kv_q8) {
+    const size_t mtp_off = opts_.kv_paged ? 0 : (size_t)mtp_kv_idx_;
+    __half* ic = d_idxk_cache_ + mtp_off * opts_.max_ctx * c_.dsa_head_dim;
+    if (opts_.kv_q8 || opts_.kv_paged) {
         const size_t nb_hd = (size_t)(c_.head_dim / 32);
-        int8_t* kq = d_k_cache_q8_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        __half* ks = d_k_sc_q8_    + (size_t)attn_slot * opts_.max_ctx * nb_hd;
-        int8_t* vq = d_v_cache_q8_ + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        __half* vs = d_v_sc_q8_    + (size_t)attn_slot * opts_.max_ctx * nb_hd;
+        int8_t* kq = d_k_cache_q8_ + mtp_off * opts_.max_ctx * c_.head_dim;
+        __half* ks = d_k_sc_q8_    + mtp_off * opts_.max_ctx * nb_hd;
+        int8_t* vq = d_v_cache_q8_ + mtp_off * opts_.max_ctx * c_.head_dim;
+        __half* vs = d_v_sc_q8_    + mtp_off * opts_.max_ctx * nb_hd;
         launch_kv_store_q8(d_attn_k_, d_attn_v_, d_idx_k_, kq, ks, vq, vs, ic,
                            d_mtp_pos_, c_.head_dim, c_.dsa_head_dim, stream_, T);
     } else {
-        __half* kc = d_k_cache_    + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
-        __half* vc = d_v_cache_    + (size_t)attn_slot * opts_.max_ctx * c_.head_dim;
+        __half* kc = d_k_cache_    + mtp_off * opts_.max_ctx * c_.head_dim;
+        __half* vc = d_v_cache_    + mtp_off * opts_.max_ctx * c_.head_dim;
         launch_kv_store_f16(d_attn_k_, d_attn_v_, d_idx_k_, kc, vc, ic,
                             d_mtp_pos_, c_.head_dim, c_.dsa_head_dim, stream_, T);
     }
@@ -1708,8 +1822,12 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                      + align256((size_t)ch * c_.dsa_head_dim * sizeof(float)) * 2;
         return std::max({b_route, b_gdp, b_sdsa, b_ffn, b_mtp});
     };
+    const int pf_end_pos = slot_pos_[slot] + n_tokens;
+    const size_t pf_idx_f16_elems = (opts_.kv_paged && pf_end_pos > c_.dsa_topk)
+                                    ? (size_t)pf_end_pos * c_.dsa_head_dim : 0;
     auto calc_total_vram = [&](int ch) -> size_t {
-        size_t fixed = max_w_elems * sizeof(__nv_bfloat16) + 4 * exp_stride + 32ULL * 1024 * 1024;
+        size_t fixed = max_w_elems * sizeof(__nv_bfloat16) + 4 * exp_stride + 32ULL * 1024 * 1024
+                     + pf_idx_f16_elems * sizeof(__half);
         size_t per_tok = (size_t)c_.dim * (sizeof(uint16_t) + 6 * sizeof(float))
                        + (size_t)c_.expert_latent * (5 * sizeof(float))
                        + (size_t)max_in * sizeof(__nv_bfloat16)
@@ -1763,6 +1881,7 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     GpuQActBlock32*   d_g0_xq      = nullptr; // unused when use_tc_moe or exact_mxfp4
     float*            d_g0_mid     = use_tc_moe ? nullptr : pf.dalloc<float>((size_t)max_pairs * c_.expert_hidden);
     GpuQActBlock32*   d_g0_mq      = nullptr; // unused when use_tc_moe or exact_mxfp4
+    __half*           d_idxk_f16_tmp = (pf_idx_f16_elems > 0) ? pf.dalloc<__half>(pf_idx_f16_elems) : nullptr;
 
     // Aliased union scratch for mutually-exclusive phases: Route / GDP / SDSA / FFN / MTP
     uint8_t* d_union = pf.dalloc<uint8_t>(calc_union_bytes(kChunk));
@@ -2094,10 +2213,26 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                                      c_.dsa_head_dim, c_.dsa_norm_eps, stream_, T);
 
                     const size_t kv_layer_idx = (size_t)(kv_slot_base + bd.attn_idx);
-                    __half* ic = d_idxk_cache_ + kv_layer_idx * opts_.max_ctx * c_.dsa_head_dim;
+                    __half*  ic     = opts_.kv_paged ? d_idxk_f16_tmp
+                                                     : (d_idxk_cache_ + kv_layer_idx * opts_.max_ctx * c_.dsa_head_dim);
+                    uint8_t* ic_fp8 = opts_.kv_paged
+                                      ? (d_idxk_fp8_ + ((size_t)bd.attn_idx * n_slots_ + slot) * opts_.max_ctx * c_.dsa_head_dim)
+                                      : nullptr;
+                    __half*  ic_sc  = opts_.kv_paged
+                                      ? (d_idxk_sc_  + ((size_t)bd.attn_idx * n_slots_ + slot) * opts_.max_ctx)
+                                      : nullptr;
                     h_pos_stage_[56] = chunk_pos;
                     CUDA_CHECK(cudaMemcpyAsync(d_pos_, &h_pos_stage_[56], sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                    if (opts_.kv_q8) {
+                    if (opts_.kv_paged) {
+                        launch_kv_store_q8_fp8idx(
+                            d_attn_k, d_attn_v, d_idx_k,
+                            paged_kv_.dev_host_k_q8(bd.attn_idx, slot), paged_kv_.dev_host_k_sc(bd.attn_idx, slot),
+                            paged_kv_.dev_host_v_q8(bd.attn_idx, slot), paged_kv_.dev_host_v_sc(bd.attn_idx, slot),
+                            ic_fp8, ic_sc,
+                            paged_kv_.key_to_slot(bd.attn_idx) + (size_t)slot * opts_.max_ctx,
+                            paged_kv_.slot_to_key(bd.attn_idx), paged_kv_.slot_epoch(bd.attn_idx),
+                            d_pos_, c_.head_dim, c_.dsa_head_dim, stream_, T);
+                    } else if (opts_.kv_q8) {
                         const size_t nb_hd = (size_t)(c_.head_dim / 32);
                         int8_t* kq = d_k_cache_q8_ + kv_layer_idx * opts_.max_ctx * c_.head_dim;
                         __half* ks = d_k_sc_q8_    + kv_layer_idx * opts_.max_ctx * nb_hd;
@@ -2118,6 +2253,10 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                                          c_.dim, c_.dsa_norm_eps, stream_, T);
                         gemm(bw.idx_wq_b, d_idx_qin, d_idx_q, T);
                         gemm(bw.idx_weights, d_x, d_idx_w, T);
+                        if (opts_.kv_paged) {
+                            launch_dequant_idxk_fp8_to_f16(ic_fp8, ic_sc, d_idxk_f16_tmp,
+                                                           chunk_pos + T, c_.dsa_head_dim, stream_);
+                        }
                     }
                     double t_sa0 = sync_now();
                     pf_t_sdsa_gemm += t_sa0 - t_m0;
@@ -2151,7 +2290,13 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                     }
                     // Launch 1-pass MQA attention ONCE for all T tokens -> 100% SM saturation even at 500K-1M!
                     double tav0 = sync_now();
-                    if (opts_.kv_q8) {
+                    if (opts_.kv_paged) {
+                        launch_sdsa_attn_prefill_q8(
+                            d_attn_q,
+                            paged_kv_.dev_host_k_q8(bd.attn_idx, slot), paged_kv_.dev_host_k_sc(bd.attn_idx, slot),
+                            paged_kv_.dev_host_v_q8(bd.attn_idx, slot), paged_kv_.dev_host_v_sc(bd.attn_idx, slot),
+                            d_dsa_sel, chunk_pos, c_.dsa_topk, d_attn_o, c_.n_heads, c_.head_dim, T, stream_);
+                    } else if (opts_.kv_q8) {
                         const size_t nb_hd = (size_t)(c_.head_dim / 32);
                         const int8_t* kq = d_k_cache_q8_ + kv_layer_idx * opts_.max_ctx * c_.head_dim;
                         const __half* ks = d_k_sc_q8_    + kv_layer_idx * opts_.max_ctx * nb_hd;
@@ -2416,18 +2561,19 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
                                  c_.dsa_head_dim, c_.dsa_norm_eps, stream_, n_mtp);
                 h_pos_stage_[58] = mtp_pos_;
                 CUDA_CHECK(cudaMemcpyAsync(d_mtp_pos_, &h_pos_stage_[58], sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
-                __half* ic = d_idxk_cache_ + (size_t)mtp_kv_idx_ * opts_.max_ctx * c_.dsa_head_dim;
-                if (opts_.kv_q8) {
+                const size_t mtp_off = opts_.kv_paged ? 0 : (size_t)mtp_kv_idx_;
+                __half* ic = d_idxk_cache_ + mtp_off * opts_.max_ctx * c_.dsa_head_dim;
+                if (opts_.kv_q8 || opts_.kv_paged) {
                     const size_t nb_hd = (size_t)(c_.head_dim / 32);
-                    int8_t* kq = d_k_cache_q8_ + (size_t)mtp_kv_idx_ * opts_.max_ctx * c_.head_dim;
-                    __half* ks = d_k_sc_q8_    + (size_t)mtp_kv_idx_ * opts_.max_ctx * nb_hd;
-                    int8_t* vq = d_v_cache_q8_ + (size_t)mtp_kv_idx_ * opts_.max_ctx * c_.head_dim;
-                    __half* vs = d_v_sc_q8_    + (size_t)mtp_kv_idx_ * opts_.max_ctx * nb_hd;
+                    int8_t* kq = d_k_cache_q8_ + mtp_off * opts_.max_ctx * c_.head_dim;
+                    __half* ks = d_k_sc_q8_    + mtp_off * opts_.max_ctx * nb_hd;
+                    int8_t* vq = d_v_cache_q8_ + mtp_off * opts_.max_ctx * c_.head_dim;
+                    __half* vs = d_v_sc_q8_    + mtp_off * opts_.max_ctx * nb_hd;
                     launch_kv_store_q8(d_mtp_ak, d_mtp_av, d_mtp_ik, kq, ks, vq, vs, ic,
                                        d_mtp_pos_, c_.head_dim, c_.dsa_head_dim, stream_, n_mtp);
                 } else {
-                    __half* kc = d_k_cache_    + (size_t)mtp_kv_idx_ * opts_.max_ctx * c_.head_dim;
-                    __half* vc = d_v_cache_    + (size_t)mtp_kv_idx_ * opts_.max_ctx * c_.head_dim;
+                    __half* kc = d_k_cache_    + mtp_off * opts_.max_ctx * c_.head_dim;
+                    __half* vc = d_v_cache_    + mtp_off * opts_.max_ctx * c_.head_dim;
                     launch_kv_store_f16(d_mtp_ak, d_mtp_av, d_mtp_ik, kc, vc, ic,
                                         d_mtp_pos_, c_.head_dim, c_.dsa_head_dim, stream_, n_mtp);
                 }
@@ -2520,11 +2666,17 @@ void Engine::save_prefix_slot(int slot, const std::vector<int32_t>& tokens) {
         est_bytes += (gdp_S_slot_stride_ + gdp_qh_slot_stride_ + gdp_kh_slot_stride_ + gdp_vh_slot_stride_) * sizeof(float);
     }
     if (n_save_attn > 0) {
-        est_bytes += (size_t)n_save_attn * spos * c_.dsa_head_dim * sizeof(uint16_t);
-        if (opts_.kv_q8) {
+        if (opts_.kv_paged) {
+            est_bytes += (size_t)c_.n_attn * spos * (c_.dsa_head_dim * sizeof(uint8_t) + sizeof(uint16_t));
+            if (save_mtp) est_bytes += (size_t)spos * c_.dsa_head_dim * sizeof(uint16_t);
             est_bytes += (size_t)n_save_attn * spos * (2ULL * c_.head_dim * sizeof(int8_t) + 2ULL * nb_hd * sizeof(uint16_t));
         } else {
-            est_bytes += (size_t)n_save_attn * spos * (2ULL * c_.head_dim * sizeof(uint16_t));
+            est_bytes += (size_t)n_save_attn * spos * c_.dsa_head_dim * sizeof(uint16_t);
+            if (opts_.kv_q8) {
+                est_bytes += (size_t)n_save_attn * spos * (2ULL * c_.head_dim * sizeof(int8_t) + 2ULL * nb_hd * sizeof(uint16_t));
+            } else {
+                est_bytes += (size_t)n_save_attn * spos * (2ULL * c_.head_dim * sizeof(uint16_t));
+            }
         }
     }
     if (est_bytes > kMaxPrefixBytes) return;
@@ -2559,6 +2711,47 @@ void Engine::save_prefix_slot(int slot, const std::vector<int32_t>& tokens) {
     }
     const int n_save_attn = c_.n_attn + (snap.has_mtp_kv ? 1 : 0);
     if (n_save_attn > 0) {
+        if (opts_.kv_paged) {
+            const size_t nb_hd = (size_t)(c_.head_dim / 32);
+            snap.k_cache_q8.resize((size_t)n_save_attn * spos * c_.head_dim);
+            snap.k_sc_q8.resize((size_t)n_save_attn * spos * nb_hd);
+            snap.v_cache_q8.resize((size_t)n_save_attn * spos * c_.head_dim);
+            snap.v_sc_q8.resize((size_t)n_save_attn * spos * nb_hd);
+            snap.idxk_fp8.resize((size_t)c_.n_attn * spos * c_.dsa_head_dim);
+            snap.idxk_sc.resize((size_t)c_.n_attn * spos);
+            for (int k = 0; k < c_.n_attn; ++k) {
+                // Trunk K/V is already in host DDR5 — pure host memcpy (zero GPU D2H!)
+                std::memcpy(snap.k_cache_q8.data() + (size_t)k * spos * c_.head_dim,
+                            paged_kv_.host_k_q8(k, slot), (size_t)spos * c_.head_dim * sizeof(int8_t));
+                std::memcpy(snap.k_sc_q8.data() + (size_t)k * spos * nb_hd,
+                            paged_kv_.host_k_sc(k, slot), (size_t)spos * nb_hd * sizeof(__half));
+                std::memcpy(snap.v_cache_q8.data() + (size_t)k * spos * c_.head_dim,
+                            paged_kv_.host_v_q8(k, slot), (size_t)spos * c_.head_dim * sizeof(int8_t));
+                std::memcpy(snap.v_sc_q8.data() + (size_t)k * spos * nb_hd,
+                            paged_kv_.host_v_sc(k, slot), (size_t)spos * nb_hd * sizeof(__half));
+                const size_t idx_off = ((size_t)k * n_slots_ + slot) * opts_.max_ctx;
+                CUDA_CHECK(cudaMemcpy(snap.idxk_fp8.data() + (size_t)k * spos * c_.dsa_head_dim,
+                                      d_idxk_fp8_ + idx_off * c_.dsa_head_dim,
+                                      (size_t)spos * c_.dsa_head_dim * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(snap.idxk_sc.data() + (size_t)k * spos,
+                                      d_idxk_sc_ + idx_off,
+                                      (size_t)spos * sizeof(__half), cudaMemcpyDeviceToHost));
+            }
+            if (snap.has_mtp_kv) {
+                const int k = c_.n_attn;
+                snap.idxk_cache.resize((size_t)spos * c_.dsa_head_dim);
+                CUDA_CHECK(cudaMemcpy(snap.k_cache_q8.data() + (size_t)k * spos * c_.head_dim,
+                                      d_k_cache_q8_, (size_t)spos * c_.head_dim * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(snap.k_sc_q8.data() + (size_t)k * spos * nb_hd,
+                                      d_k_sc_q8_, (size_t)spos * nb_hd * sizeof(__half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(snap.v_cache_q8.data() + (size_t)k * spos * c_.head_dim,
+                                      d_v_cache_q8_, (size_t)spos * c_.head_dim * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(snap.v_sc_q8.data() + (size_t)k * spos * nb_hd,
+                                      d_v_sc_q8_, (size_t)spos * nb_hd * sizeof(__half), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(snap.idxk_cache.data(),
+                                      d_idxk_cache_, (size_t)spos * c_.dsa_head_dim * sizeof(__half), cudaMemcpyDeviceToHost));
+            }
+        } else {
         auto src_idx = [&](int k) -> size_t {
             return (k < c_.n_attn) ? (size_t)(slot * c_.n_attn + k) : (size_t)mtp_kv_idx_;
         };
@@ -2602,6 +2795,7 @@ void Engine::save_prefix_slot(int slot, const std::vector<int32_t>& tokens) {
                                       d_idxk_cache_ + sl * opts_.max_ctx * c_.dsa_head_dim,
                                       (size_t)spos * c_.dsa_head_dim * sizeof(__half), cudaMemcpyDeviceToHost));
             }
+        }
         }
     }
     snap.h_final.resize((size_t)c_.dim);
@@ -2653,6 +2847,44 @@ int Engine::restore_longest_prefix_slot(int slot, const std::vector<int32_t>& to
     }
     const int n_rest_attn = c_.n_attn + (restore_mtp ? 1 : 0);
     if (n_rest_attn > 0) {
+        if (opts_.kv_paged) {
+            paged_kv_.invalidate_slot(slot, stream_);
+            const size_t nb_hd = (size_t)(c_.head_dim / 32);
+            for (int k = 0; k < c_.n_attn; ++k) {
+                std::memcpy(paged_kv_.host_k_q8(k, slot),
+                            snap.k_cache_q8.data() + (size_t)k * snap.pos * c_.head_dim,
+                            (size_t)snap.pos * c_.head_dim * sizeof(int8_t));
+                std::memcpy(paged_kv_.host_k_sc(k, slot),
+                            snap.k_sc_q8.data() + (size_t)k * snap.pos * nb_hd,
+                            (size_t)snap.pos * nb_hd * sizeof(__half));
+                std::memcpy(paged_kv_.host_v_q8(k, slot),
+                            snap.v_cache_q8.data() + (size_t)k * snap.pos * c_.head_dim,
+                            (size_t)snap.pos * c_.head_dim * sizeof(int8_t));
+                std::memcpy(paged_kv_.host_v_sc(k, slot),
+                            snap.v_sc_q8.data() + (size_t)k * snap.pos * nb_hd,
+                            (size_t)snap.pos * nb_hd * sizeof(__half));
+                const size_t idx_off = ((size_t)k * n_slots_ + slot) * opts_.max_ctx;
+                CUDA_CHECK(cudaMemcpyAsync(d_idxk_fp8_ + idx_off * c_.dsa_head_dim,
+                                           snap.idxk_fp8.data() + (size_t)k * snap.pos * c_.dsa_head_dim,
+                                           (size_t)snap.pos * c_.dsa_head_dim * sizeof(uint8_t), cudaMemcpyHostToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_idxk_sc_ + idx_off,
+                                           snap.idxk_sc.data() + (size_t)k * snap.pos,
+                                           (size_t)snap.pos * sizeof(__half), cudaMemcpyHostToDevice, stream_));
+            }
+            if (restore_mtp) {
+                const int k = c_.n_attn;
+                CUDA_CHECK(cudaMemcpyAsync(d_k_cache_q8_, snap.k_cache_q8.data() + (size_t)k * snap.pos * c_.head_dim,
+                                           (size_t)snap.pos * c_.head_dim * sizeof(int8_t), cudaMemcpyHostToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_k_sc_q8_, snap.k_sc_q8.data() + (size_t)k * snap.pos * nb_hd,
+                                           (size_t)snap.pos * nb_hd * sizeof(__half), cudaMemcpyHostToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_v_cache_q8_, snap.v_cache_q8.data() + (size_t)k * snap.pos * c_.head_dim,
+                                           (size_t)snap.pos * c_.head_dim * sizeof(int8_t), cudaMemcpyHostToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_v_sc_q8_, snap.v_sc_q8.data() + (size_t)k * snap.pos * nb_hd,
+                                           (size_t)snap.pos * nb_hd * sizeof(__half), cudaMemcpyHostToDevice, stream_));
+                CUDA_CHECK(cudaMemcpyAsync(d_idxk_cache_, snap.idxk_cache.data(),
+                                           (size_t)snap.pos * c_.dsa_head_dim * sizeof(__half), cudaMemcpyHostToDevice, stream_));
+            }
+        } else {
         auto dst_idx = [&](int k) -> size_t {
             return (k < c_.n_attn) ? (size_t)(slot * c_.n_attn + k) : (size_t)mtp_kv_idx_;
         };
@@ -2689,6 +2921,7 @@ int Engine::restore_longest_prefix_slot(int slot, const std::vector<int32_t>& to
                                            snap.idxk_cache.data() + (size_t)k * snap.pos * c_.dsa_head_dim,
                                            (size_t)snap.pos * c_.dsa_head_dim * sizeof(__half), cudaMemcpyHostToDevice, stream_));
             }
+        }
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(d_slot_h_final_ + (size_t)slot * c_.dim, snap.h_final.data(),

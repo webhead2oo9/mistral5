@@ -1,6 +1,7 @@
 #include "kernels.h"
 #include "cuda_util.h"
 
+#include <cuda_fp8.h>
 #include <cmath>
 #include <cfloat>
 
@@ -3663,6 +3664,518 @@ void launch_mxfp4_expert_tc(
 
     // 6. Weighted scatter-add into d_y_out[tok, latent_dim]
     scatter_add_f32_kernel<<<g_g, 256, 0, s>>>(d_out_f32, d_toks, d_wts, d_y_out, count, latent_dim);
+}
+
+// ============================================================================
+// 11. Paged Sparse KV (Q8 int8 idxK + PureLRU Indirected Q8 SDSA Kernels)
+// ============================================================================
+// Per-token symmetric INT8 idxK (7-bit mantissa, 130 bytes/tok/layer — same size as FP8, 16x finer precision!)
+__device__ __forceinline__ uint8_t f32_to_q8_u8(float x) {
+    int q = max(-127, min(127, __float2int_rn(x)));
+    return (uint8_t)(int8_t)q;
+}
+
+__device__ __forceinline__ float q8_u8_to_f32(uint8_t b) {
+    return (float)(int8_t)b;
+}
+
+// Stores block-32 Q8_0 K/V (to mapped DDR5) AND per-token symmetric INT8 idxK (to VRAM).
+// Also invalidates any stale PureLRU resident at `pos` (critical when MTP rollback overwrites a rejected draft!).
+__global__ void kv_store_q8_fp8idx_kernel(const float* __restrict__ k,
+                                          const float* __restrict__ v,
+                                          const float* __restrict__ idx_k,
+                                          int8_t*  __restrict__ k_q8, __half* __restrict__ k_sc,
+                                          int8_t*  __restrict__ v_q8, __half* __restrict__ v_sc,
+                                          uint8_t* __restrict__ idx_k_q8, __half* __restrict__ idx_k_sc,
+                                          int32_t* __restrict__ key_to_slot_sl,
+                                          int32_t* __restrict__ slot_to_key,
+                                          uint32_t* __restrict__ slot_epoch,
+                                          const int32_t* __restrict__ d_pos,
+                                          int head_dim, int dsa_head_dim)
+{
+    const int blk   = blockIdx.x;
+    const int t     = blockIdx.y;
+    const int lane  = threadIdx.x;
+    const int pos   = (*d_pos) + t;
+    const int nb_hd = head_dim >> 5;
+
+    if (blk < nb_hd) {
+        const int d = (blk << 5) + lane;
+        const float kv = k[(size_t)t * head_dim + d];
+        const float vv = v[(size_t)t * head_dim + d];
+        float ak = fabsf(kv);
+        float av = fabsf(vv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, off));
+            av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+        }
+        const float sk = (ak > 1e-30f) ? (ak / 127.0f) : 1.0f;
+        const float sv = (av > 1e-30f) ? (av / 127.0f) : 1.0f;
+        int qk = max(-127, min(127, __float2int_rn(kv / sk)));
+        int qv = max(-127, min(127, __float2int_rn(vv / sv)));
+        k_q8[(size_t)pos * head_dim + d] = (int8_t)qk;
+        v_q8[(size_t)pos * head_dim + d] = (int8_t)qv;
+        if (lane == 0) {
+            k_sc[(size_t)pos * nb_hd + blk] = __float2half(sk);
+            v_sc[(size_t)pos * nb_hd + blk] = __float2half(sv);
+            if (blk == 0 && key_to_slot_sl) {
+                int32_t old_s = key_to_slot_sl[pos];
+                if (old_s >= 0) {
+                    key_to_slot_sl[pos] = -1;
+                    slot_to_key[old_s]  = -1;
+                    slot_epoch[old_s]   = 0;
+                }
+            }
+        }
+    } else if (blk == nb_hd) {
+        // Whole idx_k row [dsa_head_dim] quantized with 1 per-token FP16 scale -> symmetric INT8 (max 127)
+        const float* ik_t = idx_k + (size_t)t * dsa_head_dim;
+        float amax = 0.0f;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            amax = fmaxf(amax, fabsf(ik_t[d]));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        const float sc  = (amax > 1e-30f) ? (amax / 127.0f) : 1.0f;
+        const float inv = 1.0f / sc;
+        uint8_t* dst = idx_k_q8 + (size_t)pos * dsa_head_dim;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            dst[d] = f32_to_q8_u8(ik_t[d] * inv);
+        }
+        if (lane == 0) idx_k_sc[pos] = __float2half(sc);
+    }
+}
+
+void launch_kv_store_q8_fp8idx(const float* k, const float* v, const float* idx_k,
+                               int8_t* k_q8, __half* k_sc, int8_t* v_q8, __half* v_sc,
+                               uint8_t* idx_k_fp8, __half* idx_k_sc,
+                               int32_t* key_to_slot_sl, int32_t* slot_to_key, uint32_t* slot_epoch,
+                               const int32_t* d_pos, int head_dim, int dsa_head_dim,
+                               cudaStream_t s, int T)
+{
+    int nb_hd = head_dim >> 5;
+    dim3 g(nb_hd + 1, T);
+    kv_store_q8_fp8idx_kernel<<<g, 32, 0, s>>>(
+        k, v, idx_k, k_q8, k_sc, v_q8, v_sc, idx_k_fp8, idx_k_sc,
+        key_to_slot_sl, slot_to_key, slot_epoch, d_pos, head_dim, dsa_head_dim);
+}
+
+__global__ void kv_store_q8_fp8idx_batch_kernel(const float* __restrict__ k,
+                                                const float* __restrict__ v,
+                                                const float* __restrict__ idx_k,
+                                                int8_t*  __restrict__ k_q8_base, __half* __restrict__ k_sc_base,
+                                                int8_t*  __restrict__ v_q8_base, __half* __restrict__ v_sc_base,
+                                                uint8_t* __restrict__ idx_k_q8_base, __half* __restrict__ idx_k_sc_base,
+                                                int32_t* __restrict__ key_to_slot,
+                                                int32_t* __restrict__ slot_to_key,
+                                                uint32_t* __restrict__ slot_epoch,
+                                                int max_ctx,
+                                                size_t slot_kv_stride, size_t slot_sc_stride,
+                                                size_t slot_idx_stride, size_t slot_idx_sc_stride,
+                                                const int32_t* __restrict__ d_slots,
+                                                const int32_t* __restrict__ d_pos_batch,
+                                                int head_dim, int dsa_head_dim)
+{
+    const int blk   = blockIdx.x;
+    const int b     = blockIdx.y;
+    const int lane  = threadIdx.x;
+    const int sl    = d_slots[b];
+    const int pos   = d_pos_batch[b];
+    const int nb_hd = head_dim >> 5;
+
+    if (blk < nb_hd) {
+        const int d = (blk << 5) + lane;
+        const float kv = k[(size_t)b * head_dim + d];
+        const float vv = v[(size_t)b * head_dim + d];
+        float ak = fabsf(kv);
+        float av = fabsf(vv);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            ak = fmaxf(ak, __shfl_xor_sync(0xFFFFFFFFu, ak, off));
+            av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+        }
+        const float sk = (ak > 1e-30f) ? (ak / 127.0f) : 1.0f;
+        const float sv = (av > 1e-30f) ? (av / 127.0f) : 1.0f;
+        int qk = max(-127, min(127, __float2int_rn(kv / sk)));
+        int qv = max(-127, min(127, __float2int_rn(vv / sv)));
+        k_q8_base[(size_t)sl * slot_kv_stride + (size_t)pos * head_dim + d] = (int8_t)qk;
+        v_q8_base[(size_t)sl * slot_kv_stride + (size_t)pos * head_dim + d] = (int8_t)qv;
+        if (lane == 0) {
+            k_sc_base[(size_t)sl * slot_sc_stride + (size_t)pos * nb_hd + blk] = __float2half(sk);
+            v_sc_base[(size_t)sl * slot_sc_stride + (size_t)pos * nb_hd + blk] = __float2half(sv);
+            if (blk == 0 && key_to_slot) {
+                const size_t k_idx = (size_t)sl * max_ctx + pos;
+                int32_t old_s = key_to_slot[k_idx];
+                if (old_s >= 0) {
+                    key_to_slot[k_idx] = -1;
+                    slot_to_key[old_s] = -1;
+                    slot_epoch[old_s]  = 0;
+                }
+            }
+        }
+    } else if (blk == nb_hd) {
+        const float* ik_b = idx_k + (size_t)b * dsa_head_dim;
+        float amax = 0.0f;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            amax = fmaxf(amax, fabsf(ik_b[d]));
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+        }
+        const float sc  = (amax > 1e-30f) ? (amax / 127.0f) : 1.0f;
+        const float inv = 1.0f / sc;
+        uint8_t* dst = idx_k_q8_base + (size_t)sl * slot_idx_stride + (size_t)pos * dsa_head_dim;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            dst[d] = f32_to_q8_u8(ik_b[d] * inv);
+        }
+        if (lane == 0) {
+            idx_k_sc_base[(size_t)sl * slot_idx_sc_stride + pos] = __float2half(sc);
+        }
+    }
+}
+
+void launch_kv_store_q8_fp8idx_batch(const float* k, const float* v, const float* idx_k,
+                                     int8_t* k_q8_base, __half* k_sc_base,
+                                     int8_t* v_q8_base, __half* v_sc_base,
+                                     uint8_t* idx_k_fp8_base, __half* idx_k_sc_base,
+                                     int32_t* key_to_slot, int32_t* slot_to_key, uint32_t* slot_epoch,
+                                     int max_ctx,
+                                     size_t slot_kv_stride, size_t slot_sc_stride,
+                                     size_t slot_idx_stride, size_t slot_idx_sc_stride,
+                                     const int32_t* d_slots, const int32_t* d_pos_batch,
+                                     int head_dim, int dsa_head_dim, int B, cudaStream_t s)
+{
+    int nb_hd = head_dim >> 5;
+    dim3 g(nb_hd + 1, B);
+    kv_store_q8_fp8idx_batch_kernel<<<g, 32, 0, s>>>(
+        k, v, idx_k, k_q8_base, k_sc_base, v_q8_base, v_sc_base,
+        idx_k_fp8_base, idx_k_sc_base,
+        key_to_slot, slot_to_key, slot_epoch, max_ctx,
+        slot_kv_stride, slot_sc_stride, slot_idx_stride, slot_idx_sc_stride,
+        d_slots, d_pos_batch, head_dim, dsa_head_dim);
+}
+
+__global__ void dsa_score_fp8_kernel(const float* __restrict__ qi,
+                                     const float* __restrict__ wi_raw,
+                                     const uint8_t* __restrict__ idx_k_fp8,
+                                     const __half*  __restrict__ idx_k_sc,
+                                     float* __restrict__ scores,
+                                     const int32_t* __restrict__ d_pos,
+                                     int max_n_keys, int dsa_heads, int dsa_head_dim)
+{
+    const int t      = blockIdx.y;
+    const int n_keys = (*d_pos) + t + 1;
+    const int j      = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane   = threadIdx.x & 31;
+    if (j >= n_keys) return;
+
+    const float* qi_t   = qi + (size_t)t * dsa_heads * dsa_head_dim;
+    const float* wi_t   = wi_raw + (size_t)t * dsa_heads;
+    const uint8_t* kj   = idx_k_fp8 + (size_t)j * dsa_head_dim;
+    const float ksc     = __half2float(idx_k_sc[j]);
+    const float w_scale = rsqrtf((float)(dsa_heads * dsa_head_dim)) * ksc;
+    float total = 0.0f;
+    for (int h = 0; h < dsa_heads; ++h) {
+        const float* qh = qi_t + (size_t)h * dsa_head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            dot = fmaf(qh[d], q8_u8_to_f32(kj[d]), dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        if (lane == 0 && dot > 0.0f) {
+            total += (wi_t[h] * w_scale) * dot;
+        }
+    }
+    if (lane == 0) scores[(size_t)t * max_n_keys + j] = total;
+}
+
+void launch_dsa_score_fp8(const float* qi, const float* wi_raw,
+                          const uint8_t* idx_k_fp8, const __half* idx_k_sc,
+                          float* scores, const int32_t* d_pos, int max_n_keys,
+                          int dsa_heads, int dsa_head_dim, cudaStream_t s, int T)
+{
+    constexpr int warps = 4;
+    dim3 g((max_n_keys + warps - 1) / warps, T);
+    dsa_score_fp8_kernel<<<g, warps * 32, 0, s>>>(
+        qi, wi_raw, idx_k_fp8, idx_k_sc, scores, d_pos, max_n_keys, dsa_heads, dsa_head_dim);
+}
+
+__global__ void dsa_score_fp8_batch_kernel(const float* __restrict__ qi,
+                                           const float* __restrict__ wi_raw,
+                                           const uint8_t* __restrict__ idx_k_fp8_base,
+                                           const __half*  __restrict__ idx_k_sc_base,
+                                           size_t slot_idx_stride, size_t slot_idx_sc_stride,
+                                           float* __restrict__ scores,
+                                           const int32_t* __restrict__ d_slots,
+                                           const int32_t* __restrict__ d_pos_batch,
+                                           int max_n_keys, int topk,
+                                           int dsa_heads, int dsa_head_dim)
+{
+    const int b      = blockIdx.y;
+    const int n_keys = d_pos_batch[b] + 1;
+    if (n_keys <= topk) return;
+    const int j      = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane   = threadIdx.x & 31;
+    if (j >= n_keys) return;
+
+    const int sl        = d_slots[b];
+    const float* qi_b   = qi + (size_t)b * dsa_heads * dsa_head_dim;
+    const float* wi_b   = wi_raw + (size_t)b * dsa_heads;
+    const uint8_t* kj   = idx_k_fp8_base + (size_t)sl * slot_idx_stride + (size_t)j * dsa_head_dim;
+    const float ksc     = __half2float(idx_k_sc_base[(size_t)sl * slot_idx_sc_stride + j]);
+    const float w_scale = rsqrtf((float)(dsa_heads * dsa_head_dim)) * ksc;
+    float total = 0.0f;
+    for (int h = 0; h < dsa_heads; ++h) {
+        const float* qh = qi_b + (size_t)h * dsa_head_dim;
+        float dot = 0.0f;
+        for (int d = lane; d < dsa_head_dim; d += 32) {
+            dot = fmaf(qh[d], q8_u8_to_f32(kj[d]), dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xFFFFFFFFu, dot, off);
+        if (lane == 0 && dot > 0.0f) {
+            total += (wi_b[h] * w_scale) * dot;
+        }
+    }
+    if (lane == 0) scores[(size_t)b * max_n_keys + j] = total;
+}
+
+void launch_dsa_score_fp8_batch(const float* qi, const float* wi_raw,
+                                const uint8_t* idx_k_fp8_base, const __half* idx_k_sc_base,
+                                size_t slot_idx_stride, size_t slot_idx_sc_stride,
+                                float* scores,
+                                const int32_t* d_slots, const int32_t* d_pos_batch,
+                                int max_n_keys, int topk,
+                                int dsa_heads, int dsa_head_dim, int B, cudaStream_t s)
+{
+    constexpr int warps = 4;
+    dim3 g((max_n_keys + warps - 1) / warps, B);
+    dsa_score_fp8_batch_kernel<<<g, warps * 32, 0, s>>>(
+        qi, wi_raw, idx_k_fp8_base, idx_k_sc_base, slot_idx_stride, slot_idx_sc_stride,
+        scores, d_slots, d_pos_batch, max_n_keys, topk, dsa_heads, dsa_head_dim);
+}
+
+__global__ void dequant_idxk_fp8_to_f16_kernel(const uint8_t* __restrict__ idx_k_fp8,
+                                               const __half*  __restrict__ idx_k_sc,
+                                               __half* __restrict__ out_f16,
+                                               int n_keys, int dsa_head_dim)
+{
+    const size_t total = (size_t)n_keys * dsa_head_dim;
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int pos = (int)(i / (size_t)dsa_head_dim);
+    const float sc = __half2float(idx_k_sc[pos]);
+    out_f16[i] = __float2half(q8_u8_to_f32(idx_k_fp8[i]) * sc);
+}
+
+void launch_dequant_idxk_fp8_to_f16(const uint8_t* idx_k_fp8, const __half* idx_k_sc,
+                                    __half* out_f16, int n_keys, int dsa_head_dim, cudaStream_t s)
+{
+    const size_t total = (size_t)n_keys * dsa_head_dim;
+    if (total == 0) return;
+    int blocks = (int)((total + 255) / 256);
+    dequant_idxk_fp8_to_f16_kernel<<<blocks, 256, 0, s>>>(idx_k_fp8, idx_k_sc, out_f16, n_keys, dsa_head_dim);
+}
+
+// Split-K SDSA decode reading from PureLRU VRAM cache via key_to_slot[j] (single-slot, T=1..4)
+__global__ void sdsa_attn_splitk_paged_q8_kernel(const float* __restrict__ q,
+                                                 const int8_t*  __restrict__ lru_k_q8,
+                                                 const __half*  __restrict__ lru_k_sc,
+                                                 const int8_t*  __restrict__ lru_v_q8,
+                                                 const __half*  __restrict__ lru_v_sc,
+                                                 const int32_t* __restrict__ key_to_slot,
+                                                 const int32_t* __restrict__ sel_pos,
+                                                 const int32_t* __restrict__ d_pos,
+                                                 int dsa_topk,
+                                                 float* __restrict__ split_buf,
+                                                 int n_heads, int head_dim)
+{
+    const int t = blockIdx.z;
+    const int s = blockIdx.y;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+
+    const int n_keys = (*d_pos) + t + 1;
+    const bool use_sparse = (n_keys > dsa_topk);
+    const int n_sel = use_sparse ? dsa_topk : n_keys;
+
+    const int chunk = (n_sel + kSdsaSplits - 1) / kSdsaSplits;
+    const int i_beg = s * chunk;
+    const int i_end = min(n_sel, i_beg + chunk);
+
+    const size_t out_stride = (size_t)(head_dim + 2);
+    float* sb = split_buf + (((size_t)t * n_heads + h) * kSdsaSplits + s) * out_stride;
+
+    if (i_beg >= i_end) {
+        if (d == 0) { sb[head_dim] = -FLT_MAX; sb[head_dim + 1] = 0.0f; }
+        sb[d] = 0.0f;
+        return;
+    }
+
+    const int32_t* sp_t = sel_pos + (size_t)t * dsa_topk;
+    const float qd = q[((size_t)t * n_heads + h) * head_dim + d];
+    const float inv_sqrt_hd = rsqrtf((float)head_dim);
+
+    __shared__ float s_red[2][8];
+    const int wid = d >> 5;
+    const int lane = d & 31;
+    const int n_warps = head_dim >> 5;
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
+        const int j = use_sparse ? sp_t[idx] : idx;
+        const int cs = key_to_slot[j];
+        float ks = __half2float(lru_k_sc[(size_t)cs * n_warps + wid]);
+        float prod = qd * ((float)lru_k_q8[(size_t)cs * head_dim + d] * ks);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0) s_red[rbuf][wid] = prod;
+        __syncthreads();
+        float dot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < n_warps) dot += s_red[rbuf][w];
+        }
+        float sc = dot * inv_sqrt_hd;
+        float m_new = fmaxf(m, sc);
+        float alpha = (m == -FLT_MAX) ? 0.0f : expf(m - m_new);
+        float beta  = expf(sc - m_new);
+        float vs = __half2float(lru_v_sc[(size_t)cs * n_warps + wid]);
+        acc = acc * alpha + beta * ((float)lru_v_q8[(size_t)cs * head_dim + d] * vs);
+        l   = l * alpha + beta;
+        m   = m_new;
+    }
+    sb[d] = acc;
+    if (d == 0) {
+        sb[head_dim + 0] = m;
+        sb[head_dim + 1] = l;
+    }
+}
+
+void launch_sdsa_attn_decode_paged_q8(const float* q,
+                                      const int8_t* lru_k_q8, const __half* lru_k_sc,
+                                      const int8_t* lru_v_q8, const __half* lru_v_sc,
+                                      const int32_t* key_to_slot,
+                                      const int32_t* sel_pos, const int32_t* d_pos, int dsa_topk,
+                                      float* attn_out, float* split_buf, int n_heads, int head_dim,
+                                      cudaStream_t s, int T)
+{
+    dim3 g1(n_heads, kSdsaSplits, T);
+    sdsa_attn_splitk_paged_q8_kernel<<<g1, head_dim, 0, s>>>(
+        q, lru_k_q8, lru_k_sc, lru_v_q8, lru_v_sc, key_to_slot,
+        sel_pos, d_pos, dsa_topk, split_buf, n_heads, head_dim);
+    dim3 g2(n_heads, T);
+    sdsa_attn_reduce_kernel<<<g2, head_dim, 0, s>>>(split_buf, attn_out, n_heads, head_dim);
+}
+
+// Split-K SDSA batch decode reading from PureLRU VRAM cache via key_to_slot[sl * max_ctx + j]
+__global__ void sdsa_attn_splitk_paged_q8_batch_kernel(const float* __restrict__ q,
+                                                       const int8_t*  __restrict__ lru_k_q8,
+                                                       const __half*  __restrict__ lru_k_sc,
+                                                       const int8_t*  __restrict__ lru_v_q8,
+                                                       const __half*  __restrict__ lru_v_sc,
+                                                       const int32_t* __restrict__ key_to_slot,
+                                                       int max_ctx,
+                                                       const int32_t* __restrict__ sel_pos,
+                                                       const int32_t* __restrict__ d_slots,
+                                                       const int32_t* __restrict__ d_pos_batch,
+                                                       int dsa_topk,
+                                                       float* __restrict__ split_buf,
+                                                       int n_heads, int head_dim)
+{
+    const int b = blockIdx.z;
+    const int s = blockIdx.y;
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+
+    const int sl     = d_slots[b];
+    const int n_keys = d_pos_batch[b] + 1;
+    const bool use_sparse = (n_keys > dsa_topk);
+    const int n_sel = use_sparse ? dsa_topk : n_keys;
+
+    const int chunk = (n_sel + kSdsaSplits - 1) / kSdsaSplits;
+    const int i_beg = s * chunk;
+    const int i_end = min(n_sel, i_beg + chunk);
+
+    const size_t out_stride = (size_t)(head_dim + 2);
+    float* sb = split_buf + (((size_t)b * n_heads + h) * kSdsaSplits + s) * out_stride;
+
+    if (i_beg >= i_end) {
+        if (d == 0) { sb[head_dim] = -FLT_MAX; sb[head_dim + 1] = 0.0f; }
+        sb[d] = 0.0f;
+        return;
+    }
+
+    const int32_t* dir_sl = key_to_slot + (size_t)sl * max_ctx;
+    const int32_t* sp_b   = sel_pos + (size_t)b * dsa_topk;
+    const float qd = q[((size_t)b * n_heads + h) * head_dim + d];
+    const float inv_sqrt_hd = rsqrtf((float)head_dim);
+
+    __shared__ float s_red[2][8];
+    const int wid = d >> 5;
+    const int lane = d & 31;
+    const int n_warps = head_dim >> 5;
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int idx = i_beg; idx < i_end; ++idx) {
+        const int rbuf = idx & 1;
+        const int j  = use_sparse ? sp_b[idx] : idx;
+        const int cs = dir_sl[j];
+        float ks = __half2float(lru_k_sc[(size_t)cs * n_warps + wid]);
+        float prod = qd * ((float)lru_k_q8[(size_t)cs * head_dim + d] * ks);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) prod += __shfl_down_sync(0xFFFFFFFFu, prod, off);
+        if (lane == 0) s_red[rbuf][wid] = prod;
+        __syncthreads();
+        float dot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < n_warps) dot += s_red[rbuf][w];
+        }
+        float sc = dot * inv_sqrt_hd;
+        float m_new = fmaxf(m, sc);
+        float alpha = (m == -FLT_MAX) ? 0.0f : expf(m - m_new);
+        float beta  = expf(sc - m_new);
+        float vs = __half2float(lru_v_sc[(size_t)cs * n_warps + wid]);
+        acc = acc * alpha + beta * ((float)lru_v_q8[(size_t)cs * head_dim + d] * vs);
+        l   = l * alpha + beta;
+        m   = m_new;
+    }
+    sb[d] = acc;
+    if (d == 0) {
+        sb[head_dim + 0] = m;
+        sb[head_dim + 1] = l;
+    }
+}
+
+void launch_sdsa_attn_decode_paged_q8_batch(const float* q,
+                                            const int8_t* lru_k_q8, const __half* lru_k_sc,
+                                            const int8_t* lru_v_q8, const __half* lru_v_sc,
+                                            const int32_t* key_to_slot, int max_ctx,
+                                            const int32_t* sel_pos,
+                                            const int32_t* d_slots, const int32_t* d_pos_batch,
+                                            int dsa_topk,
+                                            float* attn_out, float* split_buf,
+                                            int n_heads, int head_dim, int B, cudaStream_t s)
+{
+    dim3 g1(n_heads, kSdsaSplits, B);
+    sdsa_attn_splitk_paged_q8_batch_kernel<<<g1, head_dim, 0, s>>>(
+        q, lru_k_q8, lru_k_sc, lru_v_q8, lru_v_sc, key_to_slot, max_ctx,
+        sel_pos, d_slots, d_pos_batch, dsa_topk, split_buf, n_heads, head_dim);
+    dim3 g2(n_heads, B);
+    sdsa_attn_reduce_kernel<<<g2, head_dim, 0, s>>>(split_buf, attn_out, n_heads, head_dim);
 }
 
 } // namespace mistral5

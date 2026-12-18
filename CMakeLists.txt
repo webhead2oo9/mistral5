@@ -26,6 +26,7 @@ add_library(mistral5core STATIC
     src/gpu1_worker.cu
     src/weights.cu
     src/kernels.cu
+    src/kv_lru.cu
     src/sample.cu
     src/vision_io.cpp
     src/vision.cu
