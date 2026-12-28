@@ -13,6 +13,8 @@
 #include "tokenizer.h"
 #include "vision.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -39,6 +41,32 @@ using clock_t_ = std::chrono::steady_clock;
 double ms_since(clock_t_::time_point t) {
     return std::chrono::duration<double, std::milli>(clock_t_::now() - t).count();
 }
+
+int64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(clock_t_::now().time_since_epoch()).count();
+}
+
+void reset_cuda_mask(uint32_t mask) {
+    for (int dev = 0; dev < 32; ++dev) {
+        if ((mask & (1u << dev)) != 0) {
+            if (cudaSetDevice(dev) == cudaSuccess) {
+                cudaDeviceSynchronize();
+                cudaDeviceReset();
+            }
+        }
+    }
+}
+
+struct LoadError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct UnloadReq {
+    bool                    done     = false;
+    bool                    unloaded = false;
+    std::mutex              mtx;
+    std::condition_variable cv;
+};
 
 struct HttpRequest {
     std::string                                  method, path;
@@ -351,6 +379,7 @@ struct BatchJob {
 } // namespace
 
 int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
+               std::function<std::unique_ptr<VisionEncoder>()> make_vision,
                const Tokenizer& tok,
                const ServerOptions& opts)
 {
@@ -360,36 +389,134 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
     }
     struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wg;
 
-    std::unique_ptr<Engine> eng = make_engine();
-    const int max_slots = eng->n_slots();
-    const bool kv_paged = eng->options().kv_paged;
-    std::atomic<bool> eng_loaded{true};
-    std::atomic<int>  active_count{0};
-    std::atomic<int>  queued_count{0};
+    const int  max_slots = std::max(1, std::min(kMaxSlots, opts.max_slots));
+    const bool kv_paged  = opts.kv_paged;
+    const bool vision_configured = opts.vision_enabled && static_cast<bool>(make_vision);
+    const char* kv_mode_str = kv_paged ? "paged" : (opts.kv_q8 ? "q8_0" : "fp16");
+
+    std::unique_ptr<Engine>        eng;
+    std::unique_ptr<VisionEncoder> vision;
+    std::atomic<bool>     eng_loaded{false};
+    std::atomic<bool>     eng_loading{false};
+    std::atomic<bool>     vision_loaded{false};
+    std::atomic<bool>     vision_loading{false};
+    std::atomic<uint32_t> used_dev_mask{0};
+    std::atomic<int64_t>  last_activity_ms{now_ms()};
+    std::atomic<int>      active_count{0};
+    std::atomic<int>      queued_count{0};
     std::atomic<uint64_t> kv_lru_hits_snap{0};
     std::atomic<uint64_t> kv_lru_misses_snap{0};
-    std::atomic<bool> stop_sched{false};
+    std::atomic<bool>     stop_sched{false};
+
+    auto touch_activity = [&]() {
+        last_activity_ms.store(now_ms(), std::memory_order_relaxed);
+    };
+
+    auto unload_all = [&](const std::string& reason) -> bool {
+        const bool     had_engine = (eng != nullptr);
+        const bool     had_vision = (vision != nullptr);
+        const uint32_t prev_mask  = used_dev_mask.load(std::memory_order_relaxed);
+        if (!had_engine && !had_vision && prev_mask == 0) return false;
+
+        eng.reset();
+        vision.reset();
+        eng_loaded.store(false, std::memory_order_relaxed);
+        vision_loaded.store(false, std::memory_order_relaxed);
+        kv_lru_hits_snap.store(0, std::memory_order_relaxed);
+        kv_lru_misses_snap.store(0, std::memory_order_relaxed);
+
+        const uint32_t mask = used_dev_mask.exchange(0, std::memory_order_relaxed);
+        reset_cuda_mask(mask);
+
+        std::printf("[server] unloaded%s%s%s (%s; VRAM & model RAM freed)\n",
+                    had_engine ? " engine" : "",
+                    had_vision ? " vision" : "",
+                    (!had_engine && !had_vision) ? " cuda-ctx" : "",
+                    reason.c_str());
+        std::fflush(stdout);
+        return true;
+    };
+
+    auto ensure_engine = [&]() -> Engine& {
+        if (!eng) {
+            std::printf("[server] loading engine on demand...\n");
+            std::fflush(stdout);
+            uint32_t touch_bits = 1u << 0;
+            if (opts.use_gpu1) {
+                int n_dev = 0;
+                if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev >= 2) {
+                    touch_bits |= (1u << 1);
+                }
+            }
+            used_dev_mask.fetch_or(touch_bits, std::memory_order_relaxed);
+            eng_loading.store(true, std::memory_order_relaxed);
+            try {
+                eng = make_engine();
+            } catch (const std::exception& ex) {
+                eng.reset();
+                eng_loading.store(false, std::memory_order_relaxed);
+                eng_loaded.store(false, std::memory_order_relaxed);
+                reset_cuda_mask(used_dev_mask.exchange(0, std::memory_order_relaxed));
+                throw LoadError(ex.what());
+            } catch (...) {
+                eng.reset();
+                eng_loading.store(false, std::memory_order_relaxed);
+                eng_loaded.store(false, std::memory_order_relaxed);
+                reset_cuda_mask(used_dev_mask.exchange(0, std::memory_order_relaxed));
+                throw LoadError("engine load failed");
+            }
+            eng_loading.store(false, std::memory_order_relaxed);
+            eng_loaded.store(true, std::memory_order_relaxed);
+        }
+        touch_activity();
+        return *eng;
+    };
+
+    auto ensure_vision = [&]() -> VisionEncoder& {
+        if (!vision) {
+            if (!vision_configured) {
+                throw std::runtime_error("server started without --vision; cannot process image_url");
+            }
+            std::printf("[server] loading vision encoder on demand...\n");
+            std::fflush(stdout);
+            vision_loading.store(true, std::memory_order_relaxed);
+            try {
+                vision = make_vision();
+            } catch (const std::exception& ex) {
+                vision.reset();
+                vision_loading.store(false, std::memory_order_relaxed);
+                vision_loaded.store(false, std::memory_order_relaxed);
+                throw LoadError(ex.what());
+            } catch (...) {
+                vision.reset();
+                vision_loading.store(false, std::memory_order_relaxed);
+                vision_loaded.store(false, std::memory_order_relaxed);
+                throw LoadError("vision encoder load failed");
+            }
+            vision_loading.store(false, std::memory_order_relaxed);
+            vision_loaded.store(true, std::memory_order_relaxed);
+        }
+        touch_activity();
+        return *vision;
+    };
+
+    if (!opts.lazy) {
+        ensure_engine();
+        if (vision_configured) {
+            ensure_vision();
+        }
+    }
 
     std::mutex sched_mtx;
     std::condition_variable sched_cv;
-    std::deque<std::shared_ptr<BatchJob>> pending_q;
+    std::deque<std::shared_ptr<BatchJob>>   pending_q;
+    std::vector<std::shared_ptr<UnloadReq>> unload_reqs;
 
-    // Single dedicated Engine Scheduler Thread (owns Engine exclusively — zero CUDA races!)
+    // Single dedicated Engine Scheduler Thread (owns Engine & VisionEncoder exclusively — zero CUDA races!)
     std::thread sched_thread([&]() {
         std::vector<std::shared_ptr<BatchJob>> slots((size_t)max_slots);
-        clock_t_::time_point last_used = clock_t_::now();
         int step_counter = 0;
         int rr_cursor = 0;
-
-        auto ensure_engine = [&]() -> Engine& {
-            if (!eng) {
-                std::printf("[server] reloading engine on demand...\n");
-                eng = make_engine();
-                eng_loaded.store(true, std::memory_order_relaxed);
-            }
-            last_used = clock_t_::now();
-            return *eng;
-        };
 
         auto fail_job = [&](const std::shared_ptr<BatchJob>& job, int code, const std::string& msg) {
             std::lock_guard<std::mutex> lk(job->mtx);
@@ -422,6 +549,17 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             return !fin;
         };
 
+        auto finish_unload_reqs = [&](std::vector<std::shared_ptr<UnloadReq>>& reqs, bool did) {
+            for (auto& ur : reqs) {
+                {
+                    std::lock_guard<std::mutex> ulk(ur->mtx);
+                    ur->unloaded = did;
+                    ur->done     = true;
+                }
+                ur->cv.notify_all();
+            }
+        };
+
         while (!stop_sched.load(std::memory_order_relaxed)) {
         try {
             // 1. Reap cancelled or completed slots
@@ -447,48 +585,67 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                             }
                             eng->reset_slot(sl);
                         } catch (const std::exception& ex) {
-                            std::fprintf(stderr, "[server] reset_slot(%d) failed (%s); resetting engine\n", sl, ex.what());
-                            eng.reset();
-                            eng_loaded.store(false, std::memory_order_relaxed);
+                            std::fprintf(stderr, "[server] reset_slot(%d) failed (%s); unloading engine\n", sl, ex.what());
+                            unload_all("reset_slot error recovery");
                         }
                     }
                     slots[sl].reset();
+                    touch_activity();
                 } else {
                     ++n_active;
                 }
             }
 
-            // 2. Admit pending requests into free slots (prefer lowest slot so solo requests use slot 0 + MTP!)
+            // 2. Service explicit /unload once active slots drain, check idle unload, or admit pending requests
             {
                 std::unique_lock<std::mutex> lk(sched_mtx);
+                if (n_active == 0 && !unload_reqs.empty()) {
+                    std::vector<std::shared_ptr<UnloadReq>> reqs;
+                    reqs.swap(unload_reqs);
+                    active_count.store(0, std::memory_order_relaxed);
+                    queued_count.store((int)pending_q.size(), std::memory_order_relaxed);
+                    lk.unlock();
+                    const bool did = unload_all("requested via /unload");
+                    finish_unload_reqs(reqs, did);
+                    continue;
+                }
                 if (n_active == 0 && pending_q.empty()) {
                     active_count.store(0, std::memory_order_relaxed);
                     queued_count.store(0, std::memory_order_relaxed);
                     sched_cv.wait_for(lk, std::chrono::seconds(1), [&]() {
-                        return !pending_q.empty() || stop_sched.load(std::memory_order_relaxed);
+                        return !pending_q.empty() || !unload_reqs.empty() || stop_sched.load(std::memory_order_relaxed);
                     });
                     if (stop_sched.load(std::memory_order_relaxed)) break;
+                    if (!unload_reqs.empty()) {
+                        std::vector<std::shared_ptr<UnloadReq>> reqs;
+                        reqs.swap(unload_reqs);
+                        lk.unlock();
+                        const bool did = unload_all("requested via /unload");
+                        finish_unload_reqs(reqs, did);
+                        continue;
+                    }
                     if (pending_q.empty()) {
                         lk.unlock();
-                        if (opts.idle_unload_min > 0.0 && eng &&
-                            ms_since(last_used) >= opts.idle_unload_min * 60000.0) {
-                            std::printf("[server] idle %.1f min -> unloading engine to free VRAM/RAM\n",
-                                        opts.idle_unload_min);
-                            eng.reset();
-                            eng_loaded.store(false, std::memory_order_relaxed);
+                        if (opts.idle_unload_sec > 0 &&
+                            (eng || vision || used_dev_mask.load(std::memory_order_relaxed) != 0) &&
+                            (now_ms() - last_activity_ms.load(std::memory_order_relaxed)) >=
+                                static_cast<int64_t>(opts.idle_unload_sec) * 1000LL) {
+                            unload_all(strfmt("idle %ds", opts.idle_unload_sec));
                         }
                         continue;
                     }
                 }
-                for (int sl = 0; sl < max_slots && !pending_q.empty(); ++sl) {
-                    if (slots[sl]) continue;
-                    while (!pending_q.empty()) {
-                        auto job = pending_q.front();
-                        pending_q.pop_front();
-                        if (job->cancelled.load(std::memory_order_relaxed)) continue;
-                        slots[sl] = job;
-                        ++n_active;
-                        break;
+                if (unload_reqs.empty()) {
+                    for (int sl = 0; sl < max_slots && !pending_q.empty(); ++sl) {
+                        if (slots[sl]) continue;
+                        while (!pending_q.empty()) {
+                            auto job = pending_q.front();
+                            pending_q.pop_front();
+                            if (job->cancelled.load(std::memory_order_relaxed)) continue;
+                            slots[sl] = job;
+                            ++n_active;
+                            break;
+                        }
                     }
                 }
                 active_count.store(n_active, std::memory_order_relaxed);
@@ -503,12 +660,13 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                     Engine& e = ensure_engine();
                     job->t_pre0 = clock_t_::now();
                     if (job->has_images) {
+                        VisionEncoder& vis = ensure_vision();
                         const int dim = e.config().dim;
                         const uint16_t* emb_table = e.weights().tok_embeddings();
                         std::vector<EncodedImage> encoded_imgs;
                         encoded_imgs.reserve(job->decoded_imgs.size());
                         for (const auto& di : job->decoded_imgs) {
-                            encoded_imgs.push_back(opts.vision->encode_rgb(di.first, di.second));
+                            encoded_imgs.push_back(vis.encode_rgb(di.first, di.second));
                         }
                         for (const auto& p : job->pieces) {
                             if (p.image_idx >= 0) {
@@ -571,6 +729,9 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                         job->prompt_len  = (int)job->prompt_ids.size();
                     }
                     job->state = BatchJob::PREFILLING;
+                } catch (const LoadError& ex) {
+                    fail_job(job, 503, ex.what());
+                    slots[sl].reset();
                 } catch (const std::exception& ex) {
                     fail_job(job, 500, ex.what());
                     slots[sl].reset();
@@ -692,16 +853,21 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 }
             }
         } catch (const std::exception& ex) {
-            std::fprintf(stderr, "[server] scheduler unexpected error (%s); failing active slots & resetting engine\n", ex.what());
+            std::fprintf(stderr, "[server] scheduler unexpected error (%s); failing active slots & unloading engine\n", ex.what());
             for (int sl = 0; sl < max_slots; ++sl) {
                 if (slots[sl]) {
                     fail_job(slots[sl], 500, ex.what());
                     slots[sl].reset();
                 }
             }
-            eng.reset();
-            eng_loaded.store(false, std::memory_order_relaxed);
+            unload_all("scheduler error recovery");
         }
+        }
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx);
+            std::vector<std::shared_ptr<UnloadReq>> reqs;
+            reqs.swap(unload_reqs);
+            finish_unload_reqs(reqs, false);
         }
     });
     struct SchedGuard {
@@ -742,9 +908,17 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
         throw std::runtime_error("listen() failed");
     }
 
-    std::printf("[server] listening on http://%s:%d (model=%s, slots=%d, mtp_draft=%d, vision=%s)\n",
-                opts.host.c_str(), opts.port, opts.model_alias.c_str(), max_slots, opts.mtp_draft,
-                opts.vision ? "enabled" : "off");
+    if (opts.lazy) {
+        std::printf("[server] listening on http://%s:%d (lazy=on, idle_unload=%ds, model=%s, slots=%d, ctx=%d, kv=%s, mtp_draft=%d, vision=%s)\n",
+                    opts.host.c_str(), opts.port, opts.idle_unload_sec, opts.model_alias.c_str(),
+                    max_slots, opts.max_ctx, kv_mode_str, opts.mtp_draft,
+                    vision_configured ? "lazy" : "off");
+    } else {
+        std::printf("[server] listening on http://%s:%d (model=%s, slots=%d, ctx=%d, kv=%s, mtp_draft=%d, vision=%s, idle_unload=%ds)\n",
+                    opts.host.c_str(), opts.port, opts.model_alias.c_str(),
+                    max_slots, opts.max_ctx, kv_mode_str, opts.mtp_draft,
+                    vision_configured ? "enabled" : "off", opts.idle_unload_sec);
+    }
     std::fflush(stdout);
 
     auto handle_client = [&](SOCKET client) {
@@ -762,14 +936,32 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             return;
         }
         if (req.path == "/health" && req.method == "GET") {
+            const bool loaded  = eng_loaded.load(std::memory_order_relaxed);
+            const bool loading = eng_loading.load(std::memory_order_relaxed) ||
+                                 vision_loading.load(std::memory_order_relaxed);
+            const bool vis     = vision_loaded.load(std::memory_order_relaxed);
+            const int  act     = active_count.load(std::memory_order_relaxed);
+            const int  que     = queued_count.load(std::memory_order_relaxed);
             Json h = Json::object();
             h.set("status", "ok");
             h.set("model", opts.model_alias);
-            h.set("loaded", eng_loaded.load(std::memory_order_relaxed));
-            h.set("vision", opts.vision != nullptr);
+            h.set("loaded", loaded);
+            h.set("loading", loading);
+            h.set("lazy", opts.lazy);
+            h.set("idle_unload_sec", (int64_t)opts.idle_unload_sec);
+            h.set("ctx", (int64_t)opts.max_ctx);
+            h.set("kv", kv_mode_str);
+            h.set("vision_configured", vision_configured);
+            h.set("vision", vis);
             h.set("slots", (int64_t)max_slots);
-            h.set("active_slots", (int64_t)active_count.load(std::memory_order_relaxed));
-            h.set("queued", (int64_t)queued_count.load(std::memory_order_relaxed));
+            h.set("active_slots", (int64_t)act);
+            h.set("queued", (int64_t)que);
+            if (loaded || vis) {
+                const double idle_s = (act > 0 || que > 0 || loading)
+                    ? 0.0
+                    : std::max(0.0, static_cast<double>(now_ms() - last_activity_ms.load(std::memory_order_relaxed)) / 1000.0);
+                h.set("idle_seconds", idle_s);
+            }
             if (kv_paged) {
                 uint64_t lh = kv_lru_hits_snap.load(std::memory_order_relaxed);
                 uint64_t lm = kv_lru_misses_snap.load(std::memory_order_relaxed);
@@ -784,12 +976,14 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
             send_error(client, 401, "Unauthorized", "invalid or missing bearer token", "authentication_error");
             return;
         }
-        if (req.path == "/v1/models" && req.method == "GET") {
+        if ((req.path == "/v1/models" || req.path == "/models") && req.method == "GET") {
             Json m = Json::object();
             m.set("id", opts.model_alias);
             m.set("object", "model");
             m.set("created", (int64_t)std::time(nullptr));
             m.set("owned_by", "mistral5");
+            m.set("max_model_len", (int64_t)opts.max_ctx);
+            m.set("context_window", (int64_t)opts.max_ctx);
             Json arr = Json::array();
             arr.push(std::move(m));
             Json root = Json::object();
@@ -801,6 +995,27 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
 
         if (req.method != "POST") {
             send_error(client, 405, "Method Not Allowed", "expected POST");
+            return;
+        }
+
+        if (req.path == "/unload") {
+            auto ur = std::make_shared<UnloadReq>();
+            {
+                std::lock_guard<std::mutex> lk(sched_mtx);
+                unload_reqs.push_back(ur);
+            }
+            sched_cv.notify_one();
+            bool unloaded = false;
+            {
+                std::unique_lock<std::mutex> lk(ur->mtx);
+                ur->cv.wait(lk, [&]() { return ur->done || stop_sched.load(std::memory_order_relaxed); });
+                unloaded = ur->unloaded;
+            }
+            Json resp = Json::object();
+            resp.set("status", unloaded ? "unloaded" : "already_unloaded");
+            resp.set("loaded", eng_loaded.load(std::memory_order_relaxed));
+            resp.set("vision", vision_loaded.load(std::memory_order_relaxed));
+            send_json(client, 200, "OK", resp);
             return;
         }
 
@@ -878,7 +1093,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 std::vector<std::string> img_urls;
                 auto pieces = render_chat(*msgs, tools, copts, img_urls);
                 if (!img_urls.empty()) {
-                    if (!opts.vision) {
+                    if (!vision_configured) {
                         send_error(client, 400, "Bad Request", "server started without --vision; cannot process image_url");
                         return;
                     }
@@ -897,12 +1112,24 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                         job->prompt_ids.insert(job->prompt_ids.end(), seg.begin(), seg.end());
                     }
                     if (job->prompt_ids.empty()) { send_error(client, 400, "Bad Request", "empty prompt"); return; }
+                    if ((int)job->prompt_ids.size() + 4 >= opts.max_ctx) {
+                        send_error(client, 400, "Bad Request",
+                                   "prompt length (" + std::to_string(job->prompt_ids.size()) +
+                                   ") exceeds context window (" + std::to_string(opts.max_ctx) + ")");
+                        return;
+                    }
                 }
             } else {
                 const Json* pr = body.find("prompt");
                 if (!pr || !pr->is_string()) { send_error(client, 400, "Bad Request", "missing prompt"); return; }
                 job->prompt_ids = tok.encode(pr->sval, true, true);
                 if (job->prompt_ids.empty()) { send_error(client, 400, "Bad Request", "empty prompt"); return; }
+                if ((int)job->prompt_ids.size() + 4 >= opts.max_ctx) {
+                    send_error(client, 400, "Bad Request",
+                               "prompt length (" + std::to_string(job->prompt_ids.size()) +
+                               ") exceeds context window (" + std::to_string(opts.max_ctx) + ")");
+                    return;
+                }
             }
 
             // Enqueue into continuous-batching scheduler
@@ -918,8 +1145,10 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 std::unique_lock<std::mutex> lk(job->mtx);
                 job->cv.wait(lk, [&]() { return job->started_decode || job->done; });
                 if (job->http_err_code != 0) {
-                    send_error(client, job->http_err_code,
-                               job->http_err_code == 400 ? "Bad Request" : "Internal Server Error",
+                    const char* status_txt = (job->http_err_code == 400) ? "Bad Request"
+                                           : (job->http_err_code == 503) ? "Service Unavailable"
+                                                                         : "Internal Server Error";
+                    send_error(client, job->http_err_code, status_txt,
                                job->err_msg,
                                job->http_err_code == 400 ? "invalid_request_error" : "server_error");
                     return;

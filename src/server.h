@@ -22,11 +22,18 @@ struct ServerOptions {
     bool           cache_rebalance  = true;
     SampleParams   default_sampling;          // defaults: temp=1.0, top_p=1.0, min_p=0.005
     bool           has_default_seed = false;  // true if --seed was explicitly passed
-    double         idle_unload_min  = 0.0;    // 0 = stay loaded
-    VisionEncoder* vision           = nullptr;
+    bool           lazy             = false;  // start at 0 MiB VRAM/model RAM; hot-load on first request
+    int            idle_unload_sec  = 0;      // >0: unload engine + vision & reset CUDA after N idle seconds
+    int            max_slots        = 1;      // configured continuous-batching slots (1..kMaxSlots)
+    int            max_ctx          = 32768;  // configured max context length per slot
+    bool           kv_q8            = false;  // configured Q8_0 KV cache
+    bool           kv_paged         = false;  // configured GPU Clock-LRU paged KV cache
+    bool           use_gpu1         = true;   // whether GPU 1 may be used by Engine
+    bool           vision_enabled   = false;  // whether --vision is enabled and supported by checkpoint
 };
 
 int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
+               std::function<std::unique_ptr<VisionEncoder>()> make_vision,
                const Tokenizer& tok,
                const ServerOptions& opts);
 

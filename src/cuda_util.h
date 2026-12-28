@@ -22,3 +22,11 @@
                                                       __LINE__, #call, (int)cb_err_));                       \
         }                                                                                                    \
     } while (0)
+
+namespace mistral5 {
+
+// Queries accurate per-GPU free dedicated VRAM: takes min(cudaMemGetInfo, NVML physical free, DXGI WDDM budget headroom)
+// on Windows so desktop/browser/other-process VRAM never causes silent WDDM Shared GPU Memory eviction.
+void query_gpu_vram_info(int device, size_t& free_bytes, size_t& total_bytes);
+
+} // namespace mistral5

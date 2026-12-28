@@ -25,6 +25,7 @@ add_library(mistral5core STATIC
     src/cpu_moe.cpp
     src/gpu1_worker.cu
     src/weights.cu
+    src/vram_query.cpp
     src/kernels.cu
     src/kv_lru.cu
     src/sample.cu

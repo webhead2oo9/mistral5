@@ -99,6 +99,7 @@ Or use one of the ready-made Windows launchers:
 - `serve-nano-4x256k-paged.bat <model_dir>` — **4 × 256K paged-LRU agents** (`~1.4 GiB` KV VRAM, `4.25 GiB` DDR5, Vision enabled)
 - `serve-nano-8x256k-paged.bat <model_dir>` — **8 × 256K paged-LRU agents** (`~2.7 GiB` KV VRAM, `8.50 GiB` DDR5, Vision enabled)
 - `serve-nano-16x256k-paged.bat <model_dir>` — **16 × 256K paged-LRU agents** (`~5.0 GiB` KV VRAM, `17.0 GiB` DDR5, Vision enabled)
+- `serve-nano-lazy.bat [model_dir]` — **Lazy 4 × 256K paged-LRU** (`--lazy --idle-unload 300`, starts at `0 MiB` VRAM / `0 MiB` model RAM, hot-loads on first request, auto-unloads + resets CUDA after 300 s idle)
 
 ### 3. Query via OpenAI API
 ```bash
@@ -114,7 +115,7 @@ curl http://127.0.0.1:4850/v1/chat/completions \
   }'
 ```
 
-Full CLI flags, endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize`, `/detokenize`, `/apply-template`, `/health`), vision `image_url`, tool calling, and prefix caching are documented in [SERVER_API.md](SERVER_API.md).
+Full CLI flags (`--lazy`, `--idle-unload <sec>`, etc.), endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/tokenize`, `/detokenize`, `/apply-template`, `/health`, `/unload`), vision `image_url`, tool calling, and prefix caching are documented in [SERVER_API.md](SERVER_API.md).
 
 ---
 

@@ -242,7 +242,7 @@ Engine::Engine(const SafetensorsSet& st, const Mistral5Config& c, const EngineOp
     reset();
     size_t free0_after = 0, tot0_after = 0;
     CUDA_CHECK(cudaSetDevice(0));
-    CUDA_CHECK(cudaMemGetInfo(&free0_after, &tot0_after));
+    query_gpu_vram_info(0, free0_after, tot0_after);
     if (opts_.kv_paged) {
         std::printf("[engine] GPU0 VRAM free after init: %.2f / %.2f GiB (slots=%d, ctx=%d, kv=paged[lru=%d/layer, vram=%.2f GiB, ddr5=%.2f GiB])\n",
                     free0_after / kGiB, tot0_after / kGiB,
@@ -1845,7 +1845,7 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     int kChunk = std::min(n_tokens, 3072);
     {
         size_t free0 = 0, tot0 = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free0, &tot0));
+        query_gpu_vram_info(0, free0, tot0);
         const size_t safety = 1200ULL * 1024 * 1024; // keep >=1.2 GiB free so Windows WDDM NEVER evicts VRAM to PCIe!
         const size_t budget = (free0 > safety) ? (free0 - safety) : (256ULL * 1024 * 1024);
         while (kChunk > 256 && calc_total_vram(kChunk) > budget) {
@@ -2022,7 +2022,7 @@ int32_t Engine::prefill_embeds_slot(int slot, const uint16_t* h_emb_bf16, const 
     const bool prof = opts_.profile_prefill;
     if (prof) {
         size_t f_after = 0, t_after = 0;
-        CUDA_CHECK(cudaMemGetInfo(&f_after, &t_after));
+        query_gpu_vram_info(0, f_after, t_after);
         std::printf("[prefill-mem] kChunk=%d | GPU0 free after arena: %.1f MiB / %.1f MiB\n",
                     kChunk, f_after / kMiB, t_after / kMiB);
     }

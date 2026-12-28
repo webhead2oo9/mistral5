@@ -13,6 +13,7 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 | `serve-nano-256k.bat` | `--dense q8` + MTP `K=1` + Vision | 256K (~2.8 GiB FP16 KV) | `4850` | Long-context FP16 KV mode (`11.0 MiB / 1K toks`) |
 | `serve-nano-512k.bat` | `--dense q8 --kv q8` + MTP `K=1` + Vision | 512K (~3.5 GiB Q8_0 KV) | `4850` | Mega-context mode (`6.87 MiB / 1K toks`, **`1,826 tok/s`** @ 512K; `--ctx 1048576` also fits full 1M in `7.03 GiB` KV!) |
 | `serve-nano-4x256k.bat` | `--slots 4 --dense q8 --kv q8` + Vision | **4 × 256K** (`6.45 GiB` KV) | `4850` | Multi-agent continuous batching (`104/116/292` split, `~133 tok/s` peak aggregate @ B=4, `70.6 tok/s` solo MTP) |
+| `serve-nano-lazy.bat` | `--lazy --idle-unload 300 --slots 4 --dense q8 --kv paged` + lazy Vision | **4 × 256K** (`~1.4 GiB` KV VRAM when loaded) | `4850` | Starts at **0 MiB VRAM / 0 MiB model RAM**, hot-loads on first request, auto-unloads + resets CUDA after 300 s idle |
 
 *(Pass the model directory as an argument, e.g. `serve-nano.bat path\to\NemoChonk-Nano-95B-A7B-Preview`, or set `MISTRAL5_MODEL_DIR`.)*
 
@@ -58,8 +59,9 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 | `--no-cache-rebalance` | off | Disable dynamic hot-expert VRAM cache promotion |
 | `--host <ip>` / `--port <N>` | `127.0.0.1` / `4850` | HTTP bind address and port |
 | `--alias <name>` | `mistral5-nano-95b` | Model ID advertised in `/v1/models` and responses |
-| `--api-key <secret>` | *(none)* | Require `Authorization: Bearer <secret>` on `/v1/*` routes |
-| `--idle-unload <min>` | `0` (never) | Unload weights after N idle minutes and auto-reload on next request |
+| `--api-key <secret>` | *(none)* | Require `Authorization: Bearer <secret>` on `/v1/*` and management routes |
+| `--lazy` | off | Start server at **0 MiB VRAM / 0 MiB model RAM**; hot-load Engine on first inference request and VisionEncoder on first image request |
+| `--idle-unload <sec>` | `0` (never) | Unload Engine + VisionEncoder and reset touched CUDA devices (`cudaDeviceReset`) after `N` idle seconds (auto-reloads on next request) |
 | `--effort <low\|high\|max>` | `high` | Default Mistral 5 `reasoning_effort` |
 | `--temp`, `--top-p`, `--min-p`, `--top-k`, `--seed` | `1.0 / 1.0 / 0.005 / 0 / 0` | Default GPU sampler parameters (overrideable per API request) |
 
@@ -69,13 +71,14 @@ Standalone C++20 / CUDA / AVX-512 inference engine for **Mistral 5 Nano (`mistra
 
 | Method & Path | Description |
 |---|---|
-| `GET /health` | Returns `{"status":"ok","model":"...","loaded":true,"vision":true,"slots":N,"active_slots":A,"queued":Q}` |
-| `GET /v1/models` | OpenAI model listing |
+| `GET /health` | Lock-free readiness & lifecycle telemetry (`status`, `model`, `loaded`, `loading`, `lazy`, `idle_unload_sec`, `idle_seconds`, `ctx`, `kv`, `vision_configured`, `vision`, `slots`, `active_slots`, `queued`, plus `kv_lru_*` when `--kv paged`) |
+| `GET /v1/models` | OpenAI model listing (`id`, `max_model_len`, `context_window`) |
 | `POST /v1/chat/completions` | Chat completions with SSE streaming, `reasoning_content`, tool calls, multimodal `image_url`, and automatic hybrid KV+GDP prefix caching |
 | `POST /v1/completions` | Raw text completions (streaming and non-streaming) |
 | `POST /tokenize` | Tekken v15 tokenizer (`{"content":"...","add_special":true}` → `{"tokens":[...]}`) |
 | `POST /detokenize` | Token ID decoder (`{"tokens":[...]}` → `{"content":"..."}`) |
 | `POST /apply-template` | Render Mistral 5 chat template (`[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]`, `[INST]`) |
+| `POST /unload` | Drain active slots, unload Engine + VisionEncoder, and reset CUDA devices to free 100% of VRAM and model RAM |
 
 ### Reasoning Effort (`[THINK]` / `[/THINK]`)
 Pass `"reasoning_effort": "low" | "high" | "max"` at top level (or inside `"chat_template_kwargs"`). Reasoning text is automatically split out into `message.reasoning_content` (or `delta.reasoning_content` in SSE streams), while the final answer is emitted in `content`.

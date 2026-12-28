@@ -220,7 +220,7 @@ void Weights::load(const SafetensorsSet& st, const Mistral5Config& c, const Load
 
     size_t free0 = 0, tot0 = 0;
     CUDA_CHECK(cudaSetDevice(0));
-    CUDA_CHECK(cudaMemGetInfo(&free0, &tot0));
+    query_gpu_vram_info(0, free0, tot0);
     size_t reserve0 = (size_t)(opts.gpu0_reserve_gib * kGiB) + opts.kv_and_scratch_bytes;
     int cap_gpu0 = (free0 > reserve0) ? (int)((free0 - reserve0) / exp_bytes) : 0;
     if (opts.max_gpu0_experts >= 0) cap_gpu0 = std::min(cap_gpu0, opts.max_gpu0_experts);
@@ -230,7 +230,7 @@ void Weights::load(const SafetensorsSet& st, const Mistral5Config& c, const Load
     if (enable_gpu1 && cap_gpu0 < total_experts) {
         size_t free1 = 0, tot1 = 0;
         CUDA_CHECK(cudaSetDevice(1));
-        CUDA_CHECK(cudaMemGetInfo(&free1, &tot1));
+        query_gpu_vram_info(1, free1, tot1);
         size_t reserve1 = (size_t)(opts.gpu1_reserve_gib * kGiB);
         cap_gpu1 = (free1 > reserve1) ? (int)((free1 - reserve1) / exp_bytes) : 0;
         if (opts.max_gpu1_experts >= 0) cap_gpu1 = std::min(cap_gpu1, opts.max_gpu1_experts);

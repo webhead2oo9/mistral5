@@ -534,15 +534,16 @@ int main(int argc, char** argv) {
             else if (a == "--port")                    sopts.port = std::stoi(next());
             else if (a == "--alias")                   sopts.model_alias = next();
             else if (a == "--api-key")                 sopts.api_key = next();
-            else if (a == "--idle-unload")             sopts.idle_unload_min = std::stod(next());
+            else if (a == "--lazy")                    sopts.lazy = true;
+            else if (a == "--idle-unload")             sopts.idle_unload_sec = std::max(0, std::stoi(next()));
             else throw std::runtime_error("unknown arg: " + a);
         }
 
         if (model_dir.empty()) {
             std::fprintf(stderr,
                 "Usage:\n"
-                "  mistral5 -m <model_dir> [--parity] [--dense bf16|mxfp8|q8] [--kv fp16|q8] [--mtp-draft 0..3] [--vision] [--image <file>] [-p <prompt>] [-n <max_tokens>]\n"
-                "  mistral5 serve -m <model_dir> [--host 0.0.0.0] [--port 4850] [--slots 4] [--ctx 65536] [--dense q8] [--kv q8] [--mtp-draft 1] [--vision] [--idle-unload 30]\n");
+                "  mistral5 -m <model_dir> [--parity] [--dense bf16|mxfp8|q8] [--kv fp16|q8|paged] [--mtp-draft 0..3] [--vision] [--image <file>] [-p <prompt>] [-n <max_tokens>]\n"
+                "  mistral5 serve -m <model_dir> [--host 0.0.0.0] [--port 4850] [--slots 4] [--ctx 65536] [--dense q8] [--kv q8|paged] [--mtp-draft 1] [--vision] [--lazy] [--idle-unload 300]\n");
             return 1;
         }
 
@@ -560,19 +561,28 @@ int main(int argc, char** argv) {
         st.open_dir(model_dir);
         std::printf("[safetensors] opened %zu shards, %zu tensors\n", st.shard_count(), st.tensor_count());
 
-        std::unique_ptr<VisionEncoder> vision;
-        if (enable_vision && c.has_vision) {
-            vision = std::make_unique<VisionEncoder>(st, c, 0);
-        }
-
         if (serve_mode) {
             sopts.default_effort   = effort;
             sopts.mtp_draft        = mtp_draft;
             sopts.cache_rebalance  = cache_rebalance;
             sopts.default_sampling = sp;
-            sopts.vision           = vision.get();
+            sopts.max_slots        = eopts.n_slots;
+            sopts.max_ctx          = eopts.max_ctx;
+            sopts.kv_q8            = eopts.kv_q8;
+            sopts.kv_paged         = eopts.kv_paged;
+            sopts.use_gpu1         = eopts.use_gpu1;
+            sopts.vision_enabled   = (enable_vision && c.has_vision);
             auto make_eng = [&]() { return std::make_unique<Engine>(st, c, eopts); };
-            return run_server(make_eng, tok, sopts);
+            std::function<std::unique_ptr<VisionEncoder>()> make_vis;
+            if (sopts.vision_enabled) {
+                make_vis = [&]() { return std::make_unique<VisionEncoder>(st, c, 0); };
+            }
+            return run_server(make_eng, make_vis, tok, sopts);
+        }
+
+        std::unique_ptr<VisionEncoder> vision;
+        if (enable_vision && c.has_vision) {
+            vision = std::make_unique<VisionEncoder>(st, c, 0);
         }
 
         Engine eng(st, c, eopts);
